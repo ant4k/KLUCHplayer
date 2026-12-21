@@ -1,0 +1,398 @@
+package com.kluch.player
+
+import android.Manifest
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kluch.player.data.KluchThemeId
+import com.kluch.player.player.KluchViewModel
+import com.kluch.player.ui.KluchBackdrop
+import com.kluch.player.ui.paletteFor
+
+enum class Screen { HOME, WAVE, OFFLINE, SEARCH, SETTINGS }
+
+private val GENRES = listOf("Спокойное", "Поп", "Рок", "Рэп", "Электроника", "Ночь")
+
+class MainActivity : ComponentActivity() {
+    private val vm: KluchViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        }
+        setContent { KluchRoot(vm) }
+    }
+}
+
+@Composable
+private fun KluchRoot(vm: KluchViewModel) {
+    val theme by vm.theme.collectAsState()
+    var screen by remember { mutableStateOf(Screen.HOME) }
+
+    KluchBackdrop(theme = theme) {
+        when (screen) {
+            Screen.HOME -> HomeScreen(
+                vm = vm,
+                onOpenSearch = { screen = Screen.SEARCH },
+                onOpenWave = { vm.startWave(); screen = Screen.WAVE },
+                onOpenOffline = { screen = Screen.OFFLINE },
+                onOpenSettings = { screen = Screen.SETTINGS }
+            )
+            Screen.WAVE -> WaveScreen(vm = vm, onBack = { screen = Screen.HOME })
+            Screen.OFFLINE -> OfflineScreen(vm = vm, onBack = { screen = Screen.HOME })
+            Screen.SEARCH -> SearchScreen(vm = vm, onBack = { screen = Screen.HOME })
+            Screen.SETTINGS -> SettingsScreen(vm = vm, onBack = { screen = Screen.HOME })
+        }
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    vm: KluchViewModel,
+    onOpenSearch: () -> Unit,
+    onOpenWave: () -> Unit,
+    onOpenOffline: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val palette = paletteFor(vm.theme.collectAsState().value)
+    val selectedGenre by vm.selectedGenre.collectAsState()
+    val isOnline by vm.isOnline.collectAsState()
+
+    Box(modifier = Modifier.fillMaxSize().padding(20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("KLUCH", color = palette.accent, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!isOnline) {
+                    Text("Офлайн", color = Color(0xFFFFB3B2), fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
+                }
+                IconButton(onClick = onOpenSearch) {
+                    Icon(Icons.Rounded.Search, contentDescription = "Поиск", tint = palette.text)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Surface(
+                onClick = onOpenWave,
+                shape = CircleShape,
+                color = palette.accent,
+                modifier = Modifier.size(204.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.background(Brush.radialGradient(listOf(Color(0xFFFFE693), palette.accent)))
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("ВОЛНА", color = Color(0xFF141109), fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(
+                            if (selectedGenre == null) "Вразброс" else selectedGenre!!,
+                            color = Color(0xCC141109),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+            Text("Нажми жанр чтобы включить, ещё раз — чтобы выключить", color = palette.muted, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(GENRES) { g ->
+                    FilterChip(
+                        selected = selectedGenre == g,
+                        onClick = { vm.toggleGenre(g) },
+                        label = { Text(g) }
+                    )
+                }
+            }
+        }
+
+        TextButton(onClick = onOpenOffline, modifier = Modifier.align(Alignment.BottomStart)) {
+            Text("Офлайн", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        TextButton(onClick = onOpenSettings, modifier = Modifier.align(Alignment.BottomEnd)) {
+            Text("Настройки", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
+    val palette = paletteFor(vm.theme.collectAsState().value)
+    val track by vm.currentTrack.collectAsState()
+    val playing by vm.isPlaying.collectAsState()
+    val pos by vm.positionMs.collectAsState()
+    val dur by vm.durationMs.collectAsState()
+    val genre by vm.selectedGenre.collectAsState()
+    val reason by vm.waveReason.collectAsState()
+
+    Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("МОЯ ВОЛНА", color = palette.accent, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                Text(reason, color = palette.muted, fontSize = 11.sp)
+            }
+            Spacer(Modifier.size(48.dp))
+        }
+
+        Spacer(Modifier.height(24.dp))
+        Box(modifier = Modifier.size(180.dp).align(Alignment.CenterHorizontally), contentAlignment = Alignment.Center) {
+            Surface(shape = CircleShape, color = palette.card, modifier = Modifier.fillMaxSize()) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Key, null, tint = palette.accent, modifier = Modifier.size(72.dp))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(24.dp))
+        Text(track?.title ?: "Нажми «Вперёд»", color = palette.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text(track?.artist ?: "KLUCH", color = palette.muted, fontSize = 15.sp)
+
+        Spacer(Modifier.height(12.dp))
+        Slider(
+            value = if (dur > 0) pos.toFloat() / dur else 0f,
+            onValueChange = { if (dur > 0) vm.seekTo((it * dur).toLong()) }
+        )
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { vm.prevTrack() }) { Icon(Icons.Rounded.SkipPrevious, null, tint = palette.text, modifier = Modifier.size(38.dp)) }
+            Button(
+                onClick = { vm.togglePlayPause() },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                shape = CircleShape,
+                modifier = Modifier.size(72.dp)
+            ) {
+                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, tint = Color.Black, modifier = Modifier.size(34.dp))
+            }
+            IconButton(onClick = { vm.nextTrack() }) { Icon(Icons.Rounded.SkipNext, null, tint = palette.text, modifier = Modifier.size(38.dp)) }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { track?.let(vm::downloadTrack) }) {
+                Icon(if (track?.isDownloaded == true) Icons.Rounded.Check else Icons.Rounded.Download, null, tint = palette.accent)
+                Text(if (track?.isDownloaded == true) " Скачано" else " Скачать", color = palette.text)
+            }
+            TextButton(onClick = { vm.hideCurrentForever() }) { Text("Не включать", color = palette.muted) }
+            IconButton(onClick = { vm.toggleLike() }) {
+                Icon(if (track?.liked == true) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, null, tint = palette.accent)
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(GENRES) { g ->
+                FilterChip(
+                    selected = genre == g,
+                    onClick = {
+                        vm.toggleGenre(g)
+                        vm.startWave()
+                    },
+                    label = { Text(g) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineScreen(vm: KluchViewModel, onBack: () -> Unit) {
+    val palette = paletteFor(vm.theme.collectAsState().value)
+    val tracks by vm.allTracks.collectAsState()
+    val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.scanFolder(uri)
+    }
+    val offlineList = tracks.filter { (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever }
+
+    Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            Text("Офлайн", color = palette.text, fontWeight = FontWeight.Bold)
+            TextButton(onClick = { folderLauncher.launch(null) }) { Text("Папка", color = palette.accent) }
+        }
+        Spacer(Modifier.height(12.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(offlineList) { t ->
+                Surface(
+                    color = palette.card,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().clickable { vm.playOfflineTrack(t, offlineList) }
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(t.title, color = palette.text)
+                        Text("${t.artist} · ${if (t.isDownloaded) "Скачано" else "Файл"}", color = palette.muted, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
+    val palette = paletteFor(vm.theme.collectAsState().value)
+    val results by vm.searchResults.collectAsState()
+    val searching by vm.isSearching.collectAsState()
+    val localTracks by vm.allTracks.collectAsState()
+    var query by remember { mutableStateOf("") }
+    var tab by remember { mutableStateOf("Треки") }
+
+    LaunchedEffect(Unit) { vm.searchQuery("") }
+    val offlineMatches = localTracks.filter {
+        (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever &&
+            (query.isBlank()  it.title.contains(query, true)  it.artist.contains(query, true))
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            Text("Поиск полных треков", color = palette.text, fontWeight = FontWeight.Bold)
+        }
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it; vm.searchQuery(it) },
+            placeholder = { Text("Песня или автор...") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Треки", "Офлайн").forEach { item ->
+                FilterChip(selected = tab == item, onClick = { tab = item }, label = { Text(item) })
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (searching && tab != "Офлайн") {
+            CircularProgressIndicator(color = palette.accent, modifier = Modifier.align(Alignment.CenterHorizontally))
+        }
+        if (tab == "Офлайн") {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(offlineMatches) { t ->
+                    Surface(color = palette.card, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { vm.playOfflineTrack(t, offlineMatches) }) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(t.title, color = palette.text)
+                            Text(t.artist, color = palette.muted, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(results) { item ->
+                    Surface(color = palette.card, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { vm.playSearchCandidate(item) }) {
+                        Row(modifier = Modifier.padding(12.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, color = palette.text, fontWeight = FontWeight.Medium)
+                                Text("${item.artist} · ${item.source}", color = palette.muted, fontSize = 12.sp)
+                            }
+                            if (!item.isLocalOrDownloaded) {
+                                IconButton(onClick = { vm.downloadCandidate(item) }) {
+                                    Icon(Icons.Rounded.Download, contentDescription = "Скачать", tint = palette.accent)
+                                }
+                            } else {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(vm: KluchViewModel, onBack: () -> Unit) {
+    val theme by vm.theme.collectAsState()
+    val palette = paletteFor(theme)
+    val nightCalm by vm.nightCalmMode.collectAsState()
+    var feedUrl by remember { mutableStateOf(vm.prefs.customFeedUrl) }
+
+    Column(modifier = Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            Text("Настройки", color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text("Тема", color = palette.muted)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(KluchThemeId.entries) { item ->
+                FilterChip(selected = theme == item, onClick = { vm.selectTheme(item) }, label = { Text(item.title) })
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Ночной спокойный режим (23:00–06:00)", color = palette.text, modifier = Modifier.weight(1f))
+            Switch(checked = nightCalm, onCheckedChange = { vm.toggleNightCalmMode(it) })
+        }
+        OutlinedTextField(
+            value = feedUrl,
+            onValueChange = { feedUrl = it; vm.updateCustomFeedUrl(it) },
+            label = { Text("Ссылка на свой JSON/M3U каталог (необязательно)") },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
