@@ -178,7 +178,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val active = dao.getAllActive(now)
 
             val pool = if (online) {
-                active.filter { it.selected  it.streamUrl != null  it.inWaveBuffer || it.isDownloaded }
+                active.filter { it.selected || it.streamUrl != null || it.inWaveBuffer || it.isDownloaded }
             } else {
                 val cached = active.filter { it.inWaveBuffer }.sortedByDescending { it.score }
                 val offline = active.filter { it.isDownloaded || it.source == "LOCAL" }.shuffled()
@@ -223,7 +223,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 searchRepo.deduplicateBest(
                     local.filter {
-                        query.isBlank()  it.title.contains(query, true)  it.artist.contains(query, true)
+                        query.isBlank() || it.title.contains(query, true) || it.artist.contains(query, true)
                     }.map {
                         SearchTrackCandidate(
                             title = it.title,
