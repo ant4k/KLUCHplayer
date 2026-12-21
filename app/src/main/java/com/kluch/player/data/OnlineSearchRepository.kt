@@ -39,7 +39,7 @@ class OnlineSearchRepository(
     ): List<SearchTrackCandidate> = coroutineScope {
         val q = query.trim()
         val localMatches = localTracks.filter {
-            q.isEmpty()  it.title.contains(q, true)  it.artist.contains(q, true)
+            q.isEmpty() || it.title.contains(q, true) || it.artist.contains(q, true)
         }.map { it.toCandidate() }
 
         if (q.isEmpty()) {
@@ -59,7 +59,7 @@ class OnlineSearchRepository(
             addAll(customDeferred.await())
         }
             .filter { it.isFullStream && !it.streamUrl.isNullOrBlank() }
-            .filter { !skipUnder60  it.durationMs == 0L  it.durationMs >= 60_000L }
+            .filter { !skipUnder60 || it.durationMs == 0L || it.durationMs >= 60_000L }
 
         deduplicateBest(combined)
     }
@@ -180,8 +180,8 @@ class OnlineSearchRepository(
     private fun mapGenre(raw: String): String {
         val r = raw.lowercase()
         return when {
-                    "ambient" in r  "chill" in r  "calm" in r || "acoustic" in r -> "Спокойное"
-            "rock" in r  "metal" in r  "punk" in r -> "Рок"
+                    "ambient" in r || "chill" in r || "calm" in r || "acoustic" in r -> "Спокойное"
+            "rock" in r || "metal" in r || "punk" in r -> "Рок"
             "hip" in r || "rap" in r -> "Рэп"
             "electronic" in r  "edm" in r  "synth" in r -> "Электроника"
             "night" in r || "lofi" in r -> "Ночь"
