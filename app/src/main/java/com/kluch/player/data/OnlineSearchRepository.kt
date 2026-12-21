@@ -183,7 +183,7 @@ class OnlineSearchRepository(
                     "ambient" in r || "chill" in r || "calm" in r || "acoustic" in r -> "Спокойное"
             "rock" in r || "metal" in r || "punk" in r -> "Рок"
             "hip" in r || "rap" in r -> "Рэп"
-            "electronic" in r  "edm" in r  "synth" in r -> "Электроника"
+            "electronic" in r || "edm" in r || "synth" in r -> "Электроника"
             "night" in r || "lofi" in r -> "Ночь"
             "pop" in r -> "Поп"
             else -> "Спокойное"
