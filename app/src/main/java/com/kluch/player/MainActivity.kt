@@ -307,7 +307,7 @@ private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
     LaunchedEffect(Unit) { vm.searchQuery("") }
     val offlineMatches = localTracks.filter {
     (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever &&
-        (query.isBlank()  it.title.contains(query, true) || it.artist.contains(query, true))
+        (query.isBlank() || it.title.contains(query, true) || it.artist.contains(query, true))
 }
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
