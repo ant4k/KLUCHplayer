@@ -74,8 +74,9 @@ interface TrackDao {
     @Query("UPDATE tracks SET bannedForever = 1, score = score - 1 WHERE internalId = :id")
     suspend fun banForever(id: Long)
 
-    @Query("UPDATE tracks SET hiddenUntilMs = 0, bannedForever = 0 WHERE internalId = :id")
+        @Query("UPDATE tracks SET hiddenUntilMs = 0, bannedForever = 0")
     suspend fun restoreAllHidden()
+
 }
 
 @Database(entities = [TrackEntity::class], version = 3, exportSchema = false)
