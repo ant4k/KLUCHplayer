@@ -22,13 +22,14 @@ data class TrackEntity(
     val uri: String,
     val title: String,
     val artist: String,
-    val genre: String = "Спокойное",
+    val genre: String = "Без жанра",
     val durationMs: Long,
     val selected: Boolean = true,
     val inWaveBuffer: Boolean = false,
     val isDownloaded: Boolean = false,
     val localFilePath: String? = null,
     val streamUrl: String? = null,
+    val pageUrl: String? = null,
     val artworkUrl: String? = null,
     val source: String = "LOCAL",
     val bitrateKbps: Int = 0,
@@ -49,9 +50,6 @@ interface TrackDao {
     @Query("SELECT * FROM tracks WHERE bannedForever = 0 AND hiddenUntilMs <= :now")
     suspend fun getAllActive(now: Long): List<TrackEntity>
 
-    @Query("SELECT * FROM tracks WHERE inWaveBuffer = 1 AND isDownloaded = 0 AND bannedForever = 0 AND hiddenUntilMs <= :now ORDER BY score ASC, lastPlayedMs ASC")
-    suspend fun getEvictableBuffer(now: Long): List<TrackEntity>
-
     @Query("SELECT * FROM tracks WHERE uri = :uri LIMIT 1")
     suspend fun findByUri(uri: String): TrackEntity?
 
@@ -61,14 +59,11 @@ interface TrackDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(track: TrackEntity): Long
 
-    @Query("UPDATE tracks SET selected = :selected WHERE internalId = :id")
-    suspend fun setSelected(id: Long, selected: Boolean)
+    @Query("UPDATE tracks SET streamUrl = :streamUrl WHERE internalId = :id")
+    suspend fun updateStreamUrl(id: Long, streamUrl: String)
 
     @Query("UPDATE tracks SET isDownloaded = :downloaded, localFilePath = :path, inWaveBuffer = 0, sizeBytes = :sizeBytes WHERE internalId = :id")
     suspend fun markDownloaded(id: Long, downloaded: Boolean, path: String?, sizeBytes: Long)
-
-    @Query("UPDATE tracks SET inWaveBuffer = :inBuffer, sizeBytes = :sizeBytes WHERE internalId = :id")
-    suspend fun markInWaveBuffer(id: Long, inBuffer: Boolean, sizeBytes: Long)
 
     @Query("UPDATE tracks SET liked = :liked, score = score + :delta, likeBonusGiven = CASE WHEN :bonusApplied THEN 1 ELSE likeBonusGiven END WHERE internalId = :id")
     suspend fun updateLike(id: Long, liked: Boolean, delta: Int, bonusApplied: Boolean)
@@ -76,17 +71,14 @@ interface TrackDao {
     @Query("UPDATE tracks SET score = score + :delta, lastPlayedMs = :now WHERE internalId = :id")
     suspend fun addListenScore(id: Long, delta: Int, now: Long)
 
-    @Query("UPDATE tracks SET hiddenUntilMs = :untilMs, score = score - 1 WHERE internalId = :id")
-    suspend fun hideUntil(id: Long, untilMs: Long)
-
     @Query("UPDATE tracks SET bannedForever = 1, score = score - 1 WHERE internalId = :id")
     suspend fun banForever(id: Long)
 
     @Query("UPDATE tracks SET hiddenUntilMs = 0, bannedForever = 0 WHERE internalId = :id")
-    suspend fun restore(id: Long)
+    suspend fun restoreAllHidden()
 }
 
-@Database(entities = [TrackEntity::class], version = 2, exportSchema = false)
+@Database(entities = [TrackEntity::class], version = 3, exportSchema = false)
 abstract class KluchDatabase : RoomDatabase() {
     abstract fun tracks(): TrackDao
 
