@@ -63,7 +63,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private val _isOnline = MutableStateFlow(checkOnline())
     val isOnline = _isOnline.asStateFlow()
 
-    // ПРИ СТАРТЕ: null = ни одна категория не выбрана (играет вразброс)
+    // При старте жанр не выбран -> играет вразброс
     private val _selectedGenre = MutableStateFlow<String?>(null)
     val selectedGenre = _selectedGenre.asStateFlow()
 
@@ -85,17 +85,15 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSearching = MutableStateFlow(false)
     val isSearching = _isSearching.asStateFlow()
 
-    private val _waveReason = MutableStateFlow("Вразброс · все треки")
+    private val _waveReason = MutableStateFlow("Вразброс · онлайн + локалка")
     val waveReason = _waveReason.asStateFlow()
-
-    private val _folderCandidates = MutableStateFlow<List<TrackEntity>>(emptyList())
-    val folderCandidates = _folderCandidates.asStateFlow()
 
     private var controller: MediaController? = null
     private var searchJob: Job? = null
     private var sessionStartMs: Long = 0L
     private val genreSkipStreaks = mutableMapOf<String, Int>()
     private val suppressedGenres = mutableSetOf<String>()
+
     init {
         connectController()
         viewModelScope.launch {
@@ -150,11 +148,11 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             listenedMs <= 60_000L -> 1
             else -> 2
         }
-        if (listenedMs < 15_000L) {
+        if (track.source != "LOCAL" && listenedMs < 15_000L) {
             val streak = (genreSkipStreaks[track.genre] ?: 0) + 1
             genreSkipStreaks[track.genre] = streak
             if (streak >= 5) suppressedGenres.add(track.genre)
-        } else {
+        } else if (track.source != "LOCAL") {
             genreSkipStreaks[track.genre] = 0
             suppressedGenres.remove(track.genre)
         }
@@ -163,7 +161,6 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // 1-й тап по жанру — включает его. 2-й тап по этому же жанру — выключает (null = вразброс).
     fun toggleGenre(genre: String) {
         val next = if (_selectedGenre.value == genre) null else genre
         _selectedGenre.value = next
@@ -177,36 +174,51 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val nightCalm = isNightCalmWindow
             val active = dao.getAllActive(now)
 
+            val onlineSeed = if (online) {
+                withContext(Dispatchers.IO) {
+                    val queries = if (nightCalm) listOf("ambient", "lofi", "chill") else listOf("hits", "rock", "electronic", "pop")
+                    queries.flatMap { q ->
+                        searchRepo.searchAll(
+                            query = q,
+                            localTracks = emptyList(),
+                            skipUnder60 = prefs.skipUnder60Sec,
+                            customFeedUrl = prefs.customFeedUrl,
+                            mirrorsConfigUrl = prefs.mirrorsConfigUrl,
+                            hitmoEnabled = prefs.hitmoEnabled,
+                            sefonEnabled = prefs.sefonEnabled,
+                            mp3partyEnabled = prefs.mp3partyEnabled
+                        )
+                    }.take(24).mapNotNull { candidateToEntity(it) }
+                }
+            } else emptyList()
+
             val pool = if (online) {
-                active.filter { it.selected || it.streamUrl != null || it.inWaveBuffer || it.isDownloaded }
+                (active + onlineSeed).distinctBy { it.uri }
             } else {
-                val cached = active.filter { it.inWaveBuffer }.sortedByDescending { it.score }
-                val offline = active.filter { it.isDownloaded || it.source == "LOCAL" }.shuffled()
-                cached + offline
+                active.filter { it.isDownloaded || it.source == "LOCAL" }
             }
 
             val genreFilter = _selectedGenre.value
             val filtered = if (genreFilter != null) {
-                pool.filter { it.genre.equals(genreFilter, ignoreCase = true) }.ifEmpty { pool }
+                // Локалка с телефона без жанра не засоряет жанровые фильтры
+                val byGenre = pool.filter { it.source != "LOCAL" && it.genre.equals(genreFilter, ignoreCase = true) }
+                byGenre.ifEmpty { pool.filter { it.source == "LOCAL" || it.isDownloaded } }
             } else {
                 pool.shuffled()
             }
+
             _waveReason.value = when {
-                !online -> "Офлайн · кэш и файлы телефона"
+                !online -> "Офлайн · файлы и скачанное"
                 genreFilter != null -> "Жанр: $genreFilter"
-                nightCalm -> "Вразброс · ночью спокойнее"
-                else -> "Вразброс · все треки"
+                nightCalm -> "Вразброс · ночь (онлайн + локалка)"
+                else -> "Вразброс · онлайн + локалка"
             }
 
-            val queue = if (genreFilter == null) {
-                filtered.sortedByDescending { t ->
-                    var s = t.score + (0..10).random()
-                    if (t.genre in suppressedGenres) s -= 8
-                    if (nightCalm && (t.genre == "Спокойное" || t.genre == "Ночь")) s += 4
-                    s
-                }
-            } else {
-                filtered.sortedByDescending { t -> t.score + (0..4).random() }
+            val queue = filtered.sortedByDescending { t ->
+                var s = t.score + (0..10).random()
+                if (t.source != "LOCAL" && t.genre in suppressedGenres) s -= 8
+                if (nightCalm && (t.genre == "Спокойное" || t.genre == "Ночь")) s += 4
+                s
             }
             if (queue.isNotEmpty()) playQueue(queue, 0)
         }
@@ -219,7 +231,16 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             delay(250)
             val local = dao.getAllActive(System.currentTimeMillis())
             val results = if (_isOnline.value) {
-                searchRepo.searchAll(query, local, prefs.skipUnder60Sec, prefs.customFeedUrl)
+                searchRepo.searchAll(
+                    query = query,
+                    localTracks = local,
+                    skipUnder60 = prefs.skipUnder60Sec,
+                    customFeedUrl = prefs.customFeedUrl,
+                    mirrorsConfigUrl = prefs.mirrorsConfigUrl,
+                    hitmoEnabled = prefs.hitmoEnabled,
+                    sefonEnabled = prefs.sefonEnabled,
+                    mp3partyEnabled = prefs.mp3partyEnabled
+                )
             } else {
                 searchRepo.deduplicateBest(
                     local.filter {
@@ -247,54 +268,46 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playSearchCandidate(candidate: SearchTrackCandidate) {
+    fun playSearchCandidate(candidate: SearchTrackCandidate, allCandidates: List<SearchTrackCandidate> = emptyList()) {
         if (!candidate.isFullStream) return
         viewModelScope.launch {
-            val uri = candidate.localUri ?: candidate.streamUrl ?: return@launch
-            val existing = dao.findByUri(uri)
-            val entity = existing ?: run {
-                val id = dao.insert(
-                    TrackEntity(
-                        uri = uri,
-                        title = candidate.title,
-                        artist = candidate.artist,
-                        genre = candidate.genre,
-                        durationMs = candidate.durationMs,
-                        selected = true,
-                        streamUrl = candidate.streamUrl,
-                        artworkUrl = candidate.artworkUrl,
-                        source = candidate.source,
-                        bitrateKbps = candidate.bitrateKbps
-                    )
-                )
-                dao.findById(id)
-            } ?: return@launch
-            playQueue(listOf(entity), 0)
+            val entities = withContext(Dispatchers.IO) {
+                val list = if (allCandidates.isNotEmpty()) allCandidates else listOf(candidate)
+                list.mapNotNull { candidateToEntity(it) }
+            }
+            if (entities.isEmpty()) return@launch
+            val targetUri = candidate.localUri ?: candidate.streamUrl
+            val idx = entities.indexOfFirst { it.uri == targetUri }.coerceAtLeast(0)
+            playQueue(entities, idx)
         }
+    }
+
+    private suspend fun candidateToEntity(candidate: SearchTrackCandidate): TrackEntity? {
+        val uri = candidate.localUri ?: candidate.streamUrl ?: return null
+        val existing = dao.findByUri(uri)
+        if (existing != null) return existing
+        val id = dao.insert(
+            TrackEntity(
+                uri = uri,
+                title = candidate.title,
+                artist = candidate.artist,
+                genre = if (candidate.isLocalOrDownloaded) "Без жанра" else candidate.genre,
+                durationMs = candidate.durationMs,
+                selected = true,
+                streamUrl = candidate.streamUrl,
+                pageUrl = candidate.pageUrl,
+                artworkUrl = candidate.artworkUrl,
+                source = candidate.source,
+                bitrateKbps = candidate.bitrateKbps
+            )
+        )
+        return dao.findById(id)
     }
 
     fun downloadCandidate(candidate: SearchTrackCandidate) {
         if (!candidate.isFullStream || candidate.streamUrl.isNullOrBlank()) return
         viewModelScope.launch {
-            val uri = candidate.localUri ?: candidate.streamUrl
-            val existing = dao.findByUri(uri)
-            val entity = existing ?: run {
-                val id = dao.insert(
-                TrackEntity(
-                        uri = uri,
-                        title = candidate.title,
-                        artist = candidate.artist,
-                        genre = candidate.genre,
-                        durationMs = candidate.durationMs,
-                        selected = true,
-                        streamUrl = candidate.streamUrl,
-                        artworkUrl = candidate.artworkUrl,
-                        source = candidate.source,
-                        bitrateKbps = candidate.bitrateKbps
-                    )
-                )
-                dao.findById(id)
-            } ?: return@launch
+            val entity = withContext(Dispatchers.IO) { candidateToEntity(candidate) } ?: return@launch
             downloadTrack(entity)
         }
     }
@@ -330,24 +343,37 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun playQueue(list: List<TrackEntity>, startIndex: Int) {
         val c = controller ?: return
-        val items = list.map { t ->
-            val playUri = t.localFilePath?.let { "file://$it" } ?: t.streamUrl ?: t.uri
-            MediaItem.Builder()
-                .setMediaId(t.internalId.toString())
-                .setUri(playUri)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(t.title)
-                        .setArtist(t.artist)
-                        .build()
-                )
-                .build()
+        viewModelScope.launch {
+            val refreshed = withContext(Dispatchers.IO) {
+                list.mapIndexed { idx, t ->
+                    if (idx == startIndex && t.localFilePath == null && t.pageUrl != null) {
+                        val fresh = searchRepo.resolveFreshStreamUrl(t.pageUrl, t.streamUrl)
+                        if (!fresh.isNullOrBlank() && fresh != t.streamUrl) {
+                            dao.updateStreamUrl(t.internalId, fresh)
+                            t.copy(streamUrl = fresh)
+                        } else t
+                    } else t
+                }
+            }
+            val items = refreshed.map { t ->
+                val playUri = t.localFilePath?.let { "file://$it" } ?: t.streamUrl ?: t.uri
+                MediaItem.Builder()
+                    .setMediaId(t.internalId.toString())
+                    .setUri(playUri)
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(t.title)
+                            .setArtist(t.artist)
+                            .build()
+                    )
+                    .build()
+            }
+            sessionStartMs = System.currentTimeMillis()
+            _currentTrack.value = refreshed[startIndex]
+            c.setMediaItems(items, startIndex, 0L)
+            c.prepare()
+            c.play()
         }
-        sessionStartMs = System.currentTimeMillis()
-        _currentTrack.value = list[startIndex]
-        c.setMediaItems(items, startIndex, 0L)
-        c.prepare()
-        c.play()
     }
 
     fun togglePlayPause() {
@@ -384,6 +410,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun restoreHiddenTracks() {
+        viewModelScope.launch { dao.restoreAllHidden() }
+    }
+
     fun selectTheme(value: KluchThemeId) {
         prefs.theme = value
         _theme.value = value
@@ -392,14 +422,11 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleSnow(enabled: Boolean) {
         prefs.snowEnabled = enabled
         _snowEnabled.value = enabled
-    }  
+    }
+
     fun toggleNightCalmMode(enabled: Boolean) {
         prefs.nightCalmMode = enabled
         _nightCalmMode.value = enabled
-    }
-
-    fun updateCustomFeedUrl(url: String) {
-        prefs.customFeedUrl = url
     }
 
     fun scanFolder(treeUri: Uri) {
@@ -411,7 +438,6 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val root = DocumentFile.fromTreeUri(app, treeUri) ?: return@launch
-            val found = mutableListOf<TrackEntity>()
             val retriever = MediaMetadataRetriever()
             root.listFiles().filter {
                 it.isFile && (it.type?.startsWith("audio/") == true || it.name?.endsWith(".mp3", true) == true)
@@ -428,32 +454,22 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 val artist = runCatching {
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Неизвестный автор"
-                val existing = dao.findByUri(uriStr)
-                if (existing != null) {
-                    found.add(existing)
-                } else {
-                    val id = dao.insert(
+                if (dao.findByUri(uriStr) == null) {
+                    dao.insert(
                         TrackEntity(
                             uri = uriStr,
                             title = title,
                             artist = artist,
+                            genre = "Без жанра",
                             durationMs = durationMs,
                             selected = true,
                             source = "LOCAL"
                         )
                     )
-                    dao.findById(id)?.let(found::add)
                 }
             }
             runCatching { retriever.release() }
-            withContext(Dispatchers.Main) {
-                _folderCandidates.value = found
-            }
         }
-    }
-
-    fun clearFolderPicker() {
-        _folderCandidates.value = emptyList()
     }
 
     private fun checkOnline(): Boolean {
