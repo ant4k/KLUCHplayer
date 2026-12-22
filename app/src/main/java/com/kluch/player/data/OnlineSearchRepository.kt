@@ -8,6 +8,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class SearchTrackCandidate(
@@ -17,6 +18,7 @@ data class SearchTrackCandidate(
     val durationMs: Long,
     val source: String,
     val streamUrl: String?,
+    val pageUrl: String? = null,
     val artworkUrl: String?,
     val bitrateKbps: Int,
     val isFullStream: Boolean,
@@ -25,17 +27,31 @@ data class SearchTrackCandidate(
     val scoreBonus: Int = 0
 )
 
+data class MirrorConfig(
+    val hitmo: List<String> = listOf("https://music.hitmo.net", "https://rus.hitmotop.com"),
+    val sefon: List<String> = listOf("https://sefon.pro", "https://sefon.me"),
+    val mp3party: List<String> = listOf("https://mp3party.net")
+)
+
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 ) {
+    private val sourceCooldownUntil = ConcurrentHashMap<String, Long>()
+    @Volatile private var cachedConfig = MirrorConfig()
+    @Volatile private var configFetchedAt = 0L
+
     suspend fun searchAll(
         query: String,
         localTracks: List<TrackEntity>,
         skipUnder60: Boolean,
-        customFeedUrl: String = ""
+        customFeedUrl: String = "",
+        mirrorsConfigUrl: String = "",
+        hitmoEnabled: Boolean = true,
+        sefonEnabled: Boolean = true,
+        mp3partyEnabled: Boolean = true
     ): List<SearchTrackCandidate> = coroutineScope {
         val q = query.trim()
         val localMatches = localTracks.filter {
@@ -46,22 +62,80 @@ class OnlineSearchRepository(
             return@coroutineScope deduplicateBest(localMatches.filter { it.isFullStream })
         }
 
-        val audiusDeferred = async(Dispatchers.IO) { searchAudius(q) }
-        val archiveDeferred = async(Dispatchers.IO) { searchArchive(q) }
+        val config = refreshMirrorsIfNeeded(mirrorsConfigUrl)
+
         val customDeferred = async(Dispatchers.IO) {
             if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q) else emptyList()
+        }
+        val hitmoDeferred = async(Dispatchers.IO) {
+            if (hitmoEnabled && isSourceReady("HITMO")) searchHtmlCatalog("HITMO", config.hitmo, q) else emptyList()
+        }
+        val sefonDeferred = async(Dispatchers.IO) {
+            if (sefonEnabled && isSourceReady("SEFON")) searchHtmlCatalog("SEFON", config.sefon, q) else emptyList()
+        }
+        val mp3partyDeferred = async(Dispatchers.IO) {
+            if (mp3partyEnabled && isSourceReady("MP3PARTY")) searchHtmlCatalog("MP3PARTY", config.mp3party, q) else emptyList()
         }
 
         val combined = buildList {
             addAll(localMatches)
-            addAll(audiusDeferred.await())
-            addAll(archiveDeferred.await())
             addAll(customDeferred.await())
+            addAll(hitmoDeferred.await())
+            addAll(sefonDeferred.await())
+            addAll(mp3partyDeferred.await())
         }
             .filter { it.isFullStream && !it.streamUrl.isNullOrBlank() }
             .filter { !skipUnder60 || it.durationMs == 0L || it.durationMs >= 60_000L }
 
         deduplicateBest(combined)
+    }
+
+    fun resolveFreshStreamUrl(pageUrl: String?, fallbackUrl: String?): String? {
+        if (!pageUrl.isNullOrBlank()) {
+            val html = getText(pageUrl)
+            if (html != null) {
+                val mp3 = Regex("""https?://[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+                    .find(html)?.value
+                if (!mp3.isNullOrBlank()) return mp3
+            }
+        }
+        return fallbackUrl
+    }
+
+    private fun refreshMirrorsIfNeeded(configUrl: String): MirrorConfig {
+        val now = System.currentTimeMillis()
+        if (configUrl.isBlank() || now - configFetchedAt < TimeUnit.MINUTES.toMillis(30)) {
+            return cachedConfig
+        }
+        configFetchedAt = now
+        val raw = getText(configUrl) ?: return cachedConfig
+        return runCatching {
+            val root = JSONObject(raw)
+            fun readList(key: String, fallback: List<String>): List<String> {
+                val arr = root.optJSONArray(key) ?: return fallback
+                val list = buildList {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim().trimEnd('/')
+                        if (s.startsWith("http")) add(s)
+                    }
+                }
+                return list.ifEmpty { fallback }
+            }
+            MirrorConfig(
+                hitmo = readList("hitmo", cachedConfig.hitmo),
+                sefon = readList("sefon", cachedConfig.sefon),
+                mp3party = readList("mp3party", cachedConfig.mp3party)
+            ).also { cachedConfig = it }
+        }.getOrDefault(cachedConfig)
+    }
+
+    private fun isSourceReady(source: String): Boolean {
+        val until = sourceCooldownUntil[source] ?: 0L
+        return System.currentTimeMillis() >= until
+    }
+
+    private fun tripSourceCooldown(source: String) {
+        sourceCooldownUntil[source] = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(20)
     }
 
     private fun TrackEntity.toCandidate() = SearchTrackCandidate(
@@ -71,6 +145,7 @@ class OnlineSearchRepository(
         durationMs = durationMs,
         source = if (isDownloaded) "OFFLINE" else source,
         streamUrl = localFilePath?.let { "file://$it" } ?: streamUrl ?: uri,
+        pageUrl = null,
         artworkUrl = artworkUrl,
         bitrateKbps = if (isDownloaded || source == "LOCAL") 320 else bitrateKbps,
         isFullStream = true,
@@ -79,56 +154,58 @@ class OnlineSearchRepository(
         scoreBonus = score + (if (liked) 3 else 0)
     )
 
-    private fun searchAudius(query: String): List<SearchTrackCandidate> = runCatching {
+    private fun searchHtmlCatalog(source: String, mirrors: List<String>, query: String): List<SearchTrackCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val url = "https://discoveryprovider.audius.co/v1/tracks/search?query=$encoded&app_name=KLUCH"
-        val body = getText(url) ?: return emptyList()
-        val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
-        val out = mutableListOf<SearchTrackCandidate>()
-        for (i in 0 until minOf(data.length(), 15)) {
-            val item = data.optJSONObject(i) ?: continue
-            val id = item.optString("id")
-            if (id.isBlank()) continue
-            out += SearchTrackCandidate(
-                title = item.optString("title", "Без названия"),
-                artist = item.optJSONObject("user")?.optString("name") ?: "Неизвестный автор",
-                genre = mapGenre(item.optString("genre", "Спокойное")),
-                durationMs = item.optLong("duration", 0L) * 1000L,
-                source = "AUDIUS",
-                streamUrl = "https://discoveryprovider.audius.co/v1/tracks/$id/stream?app_name=KLUCH",
-                        artworkUrl = item.optJSONObject("artwork")?.optString("480x480")?.ifBlank { null },
+        for (base in mirrors) {
+            val cleanBase = base.trimEnd('/')
+            val searchUrl = when (source) {
+                "HITMO" -> "$cleanBase/search?q=$encoded"
+                "SEFON" -> "$cleanBase/search/?q=$encoded"
+                else -> "$cleanBase/search?q=$encoded"
+            }
+            val html = getText(searchUrl) ?: continue
+            val tracks = extractMp3Candidates(source, cleanBase, searchUrl, html)
+            if (tracks.isNotEmpty()) return tracks
+        }
+        tripSourceCooldown(source)
+        return emptyList()
+    }
+
+    private fun extractMp3Candidates(
+        source: String,
+        base: String,
+        pageUrl: String,
+        html: String
+    ): List<SearchTrackCandidate> {
+        val mp3Matches = Regex("""(/[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?|https?://[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?)""")
+            .findAll(html)
+            .map { it.value }
+            .distinct()
+            .take(15)
+            .toList()
+
+        val titleMatches = Regex("""data-title\s*=\s*["']([^"']+)["']""")
+            .findAll(html).map { it.groupValues[1].trim() }.toList()
+        val artistMatches = Regex("""data-artist\s*=\s*["']([^"']+)["']""")
+            .findAll(html).map { it.groupValues[1].trim() }.toList()
+
+        return mp3Matches.mapIndexed { idx, rawUrl ->
+            val fullUrl = if (rawUrl.startsWith("http")) rawUrl else "$base$rawUrl"
+            val fallbackName = rawUrl.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
+            SearchTrackCandidate(
+                title = titleMatches.getOrNull(idx)?.ifBlank { null } ?: fallbackName.ifBlank { "Трек ${idx + 1}" },
+                artist = artistMatches.getOrNull(idx)?.ifBlank { null } ?: source,
+                genre = "Без жанра",
+                durationMs = 0L,
+                source = source,
+                streamUrl = fullUrl,
+                pageUrl = pageUrl,
+                artworkUrl = null,
                 bitrateKbps = 256,
                 isFullStream = true
             )
         }
-        out
-    }.getOrDefault(emptyList())
-
-    private fun searchArchive(query: String): List<SearchTrackCandidate> = runCatching {
-        val encoded = URLEncoder.encode("$query AND mediatype:audio", "UTF-8")
-        val url = "https://archive.org/advancedsearch.php?q=$encoded&fl[]=identifier,title,creator&rows=10&output=json"
-        val body = getText(url) ?: return emptyList()
-        val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
-        val out = mutableListOf<SearchTrackCandidate>()
-        for (i in 0 until docs.length()) {
-            val doc = docs.optJSONObject(i) ?: continue
-            val id = doc.optString("identifier")
-            if (id.isBlank()) continue
-            val creator = (doc.opt("creator") as? String) ?: "Internet Archive"
-            out += SearchTrackCandidate(
-                title = doc.optString("title", id),
-                artist = creator,
-                genre = "Спокойное",
-                durationMs = 0L,
-                source = "ARCHIVE",
-                streamUrl = "https://archive.org/download/$id/$id.mp3",
-                artworkUrl = "https://archive.org/services/img/$id",
-                bitrateKbps = 192,
-                isFullStream = true
-            )
-        }
-        out
-    }.getOrDefault(emptyList())
+    }
 
     private fun searchCustomFeed(feedUrl: String, query: String): List<SearchTrackCandidate> = runCatching {
         val raw = getText(feedUrl)?.trim() ?: return emptyList()
@@ -149,10 +226,11 @@ class OnlineSearchRepository(
             out += SearchTrackCandidate(
                 title = obj.optString("title", "Без названия"),
                 artist = obj.optString("artist", "Свой каталог"),
-                genre = mapGenre(obj.optString("genre", "Спокойное")),
+                genre = obj.optString("genre", "Без жанра"),
                 durationMs = obj.optLong("durationMs", 0L),
                 source = "CUSTOM",
                 streamUrl = url,
+                pageUrl = obj.optString("pageUrl").ifBlank { null },
                 artworkUrl = obj.optString("artworkUrl").ifBlank { null },
                 bitrateKbps = obj.optInt("bitrateKbps", 320),
                 isFullStream = true
@@ -167,7 +245,7 @@ class OnlineSearchRepository(
             SearchTrackCandidate(
                 title = fileName.ifBlank { "Трек ${idx + 1}" },
                 artist = "Свой список",
-                genre = "Спокойное",
+                genre = "Без жанра",
                 durationMs = 0L,
                 source = "CUSTOM",
                 streamUrl = url,
@@ -177,21 +255,11 @@ class OnlineSearchRepository(
             )
         }
 
-    private fun mapGenre(raw: String): String {
-        val r = raw.lowercase()
-        return when {
-                    "ambient" in r || "chill" in r || "calm" in r || "acoustic" in r -> "Спокойное"
-            "rock" in r || "metal" in r || "punk" in r -> "Рок"
-            "hip" in r || "rap" in r -> "Рэп"
-            "electronic" in r || "edm" in r || "synth" in r -> "Электроника"
-            "night" in r || "lofi" in r -> "Ночь"
-            "pop" in r -> "Поп"
-            else -> "Спокойное"
-        }
-    }
-
     private fun getText(url: String): String? = runCatching {
-        val req = Request.Builder().url(url).header("User-Agent", "KLUCH-Android/0.3").build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Android; Mobile; KLUCH)")
+            .build()
         client.newCall(req).execute().use { resp -> if (!resp.isSuccessful) null else resp.body?.string() }
     }.getOrNull()
 
@@ -216,7 +284,7 @@ class OnlineSearchRepository(
     private fun normalizeKey(artist: String, title: String): String {
         fun clean(v: String) = v.lowercase()
             .replace(Regex("\\(.*?\\)|\\[.*?\\]"), " ")
-            .replace(Regex("\\b(feat\\.?|ft\\.?|official|audio|remix|live)\\b"), " ")
+            .replace(Regex("\\b(feat\\.?|ft\\.?|official|audio|remix|live|cover)\\b"), " ")
             .replace(Regex("[^a-zа-яё0-9]+"), " ")
             .trim()
         return "${clean(artist)}|${clean(title)}"
