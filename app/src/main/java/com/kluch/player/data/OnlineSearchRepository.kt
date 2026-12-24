@@ -350,21 +350,52 @@ class OnlineSearchRepository(
         return out
     }
 
-    private fun parseM3uTracks(raw: String): List<SearchTrackCandidate> =
-        raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.mapIndexed { idx, url ->
-            val fileName = url.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
-            SearchTrackCandidate(
-                title = fileName.ifBlank { "Трек ${idx + 1}" },
-                artist = "Свой список",
+        private fun parseM3uTracks(raw: String): List<SearchTrackCandidate> {
+        val lines = raw.lines().map { it.trim() }
+        val out = mutableListOf<SearchTrackCandidate>()
+        var pendingDurationMs = 0L
+        var pendingArtist = "Свой список"
+        var pendingTitle: String? = null
+
+        lines.forEachIndexed { idx, line ->
+            if (line.isEmpty()) return@forEachIndexed
+            if (line.startsWith("#EXTINF:", ignoreCase = true)) {
+                val meta = line.substringAfter(":", "")
+                val secStr = meta.substringBefore(",", "").substringBefore(" ").trim()
+                pendingDurationMs = (secStr.toLongOrNull() ?: 0L) * 1000L
+                val titlePart = meta.substringAfter(",", "").trim()
+                if (titlePart.isNotEmpty()) {
+                    if (" - " in titlePart) {
+                        pendingArtist = titlePart.substringBefore(" - ").trim().ifBlank { "Свой список" }
+                        pendingTitle = titlePart.substringAfter(" - ").trim().ifBlank { null }
+                    } else {
+                        pendingTitle = titlePart
+                    }
+                }
+                return@forEachIndexed
+            }
+            if (line.startsWith("#")) return@forEachIndexed
+
+            val fileName = line.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
+            val cleanName = java.net.URLDecoder.decode(fileName, "UTF-8").replace('_', ' ').trim()
+            out += SearchTrackCandidate(
+                title = pendingTitle ?: cleanName.ifBlank { "Трек ${idx + 1}" },
+                artist = pendingArtist,
                 genre = "Без жанра",
-                durationMs = 0L,
+                durationMs = pendingDurationMs,
                 source = "CUSTOM",
-                streamUrl = url,
+                streamUrl = line,
                 artworkUrl = null,
                 bitrateKbps = 256,
                 isFullStream = true
             )
+            pendingDurationMs = 0L
+            pendingArtist = "Свой список"
+            pendingTitle = null
         }
+        return out
+    }
+
 
     private fun getText(url: String, referer: String?): String? = runCatching {
         val builder = Request.Builder()
