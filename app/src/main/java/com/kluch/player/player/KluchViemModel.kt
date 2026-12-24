@@ -198,7 +198,16 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             _playerNotice.value = "Зеркала обновлены"
         }
     }
+    
+    fun resetSourceCooldowns() {
+        searchRepo.clearCooldowns()
+        _sourceStatus.value = searchRepo.currentStatusReport(
+            prefs.hitmoEnabled, prefs.sefonEnabled, prefs.mp3partyEnabled
+        )
+        _playerNotice.value = "Кулдаун сайтов сброшен"
+    }
 
+    
     private fun connectController() {
         val token = SessionToken(app, ComponentName(app, KluchPlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
