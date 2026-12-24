@@ -666,6 +666,10 @@ private fun SettingsScreen(vm: KluchViewModel, onBack: () -> Unit) {
             Text("mp3party.net", color = palette.text)
             Switch(checked = mp3partyOn, onCheckedChange = { mp3partyOn = it; vm.prefs.mp3partyEnabled = it })
         }
+                Button(onClick = { vm.resetSourceCooldowns() }) {
+            Text("Сбросить кулдаун сайтов")
+        }
+
 
         OutlinedTextField(
             value = mirrorsUrl,
