@@ -37,8 +37,10 @@ data class SourceStatusReport(
     val activeSources: List<String> = emptyList(),
     val cooldownSources: List<String> = emptyList(),
     val disabledSources: List<String> = emptyList(),
-    val lastMirrorsSyncMs: Long = 0L
+    val lastMirrorsSyncMs: Long = 0L,
+    val lastError: String = ""
 )
+
 
 data class SearchBatchResult(
     val tracks: List<SearchTrackCandidate>,
