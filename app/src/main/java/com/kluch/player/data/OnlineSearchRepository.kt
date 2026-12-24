@@ -28,9 +28,9 @@ data class SearchTrackCandidate(
 )
 
 data class MirrorConfig(
-    val hitmo: List<String> = listOf("https://music.hitmo.net", "https://rus.hitmotop.com"),
-    val sefon: List<String> = listOf("https://sefon.pro", "https://sefon.me"),
-    val mp3party: List<String> = listOf("https://mp3party.net")
+    val hitmo: List<String> = listOf("https://music.hitmo.net", "https://rus.hitmotop.com", "https://hitmo.club"),
+    val sefon: List<String> = listOf("https://sefon.pro", "https://sefon.me", "https://sefon.world"),
+    val mp3party: List<String> = listOf("https://mp3party.net", "https://mp3party.cc")
 )
 
 data class SourceStatusReport(
@@ -47,8 +47,10 @@ data class SearchBatchResult(
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 ) {
     private val sourceCooldownUntil = ConcurrentHashMap<String, Long>()
@@ -57,6 +59,10 @@ class OnlineSearchRepository(
 
     fun forceRefreshMirrors() {
         configFetchedAt = 0L
+    }
+
+    fun clearCooldowns() {
+        sourceCooldownUntil.clear()
     }
 
     fun currentStatusReport(
@@ -171,9 +177,9 @@ class OnlineSearchRepository(
 
     fun resolveFreshStreamUrl(pageUrl: String?, fallbackUrl: String?): String? {
         if (!pageUrl.isNullOrBlank()) {
-            val html = getText(pageUrl)
+            val html = getText(pageUrl, pageUrl)
             if (html != null) {
-                val mp3 = Regex("""https?://[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+                val mp3 = Regex("""https?://[^\s"'<>]+\.(?:mp3|m4a|aac)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
                     .find(html)?.value
                 if (!mp3.isNullOrBlank()) return mp3
             }
@@ -187,7 +193,7 @@ class OnlineSearchRepository(
             return cachedConfig
         }
         configFetchedAt = now
-        val raw = getText(configUrl) ?: return cachedConfig
+        val raw = getText(configUrl, null) ?: return cachedConfig
         return runCatching {
             val root = JSONObject(raw)
             fun readList(key: String, fallback: List<String>): List<String> {
@@ -214,7 +220,7 @@ class OnlineSearchRepository(
     }
 
     private fun tripSourceCooldown(source: String) {
-        sourceCooldownUntil[source] = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(20)
+        sourceCooldownUntil[source] = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(2)
     }
 
     private fun TrackEntity.toCandidate() = SearchTrackCandidate(
@@ -237,14 +243,28 @@ class OnlineSearchRepository(
         val encoded = URLEncoder.encode(query, "UTF-8")
         for (base in mirrors) {
             val cleanBase = base.trimEnd('/')
-            val searchUrl = when (source) {
-                "HITMO" -> "$cleanBase/search?q=$encoded"
-                "SEFON" -> "$cleanBase/search/?q=$encoded"
-                else -> "$cleanBase/search?q=$encoded"
+            val searchUrls = when (source) {
+                "HITMO" -> listOf(
+                    "$cleanBase/search?q=$encoded",
+                    "$cleanBase/search/index?q=$encoded"
+                )
+                "SEFON" -> listOf(
+                    "$cleanBase/search/?q=$encoded",
+                    "$cleanBase/search?q=$encoded"
+                )
+                else -> listOf(
+                    "$cleanBase/search?q=$encoded",
+                    "$cleanBase/mp3/$encoded.html"
+                )
             }
-            val html = getText(searchUrl) ?: continue
-            val tracks = extractMp3Candidates(source, cleanBase, searchUrl, html)
-            if (tracks.isNotEmpty()) return tracks
+            for (searchUrl in searchUrls) {
+                val html = getText(searchUrl, "$cleanBase/") ?: continue
+                val tracks = extractMp3Candidates(source, cleanBase, searchUrl, html)
+                if (tracks.isNotEmpty()) {
+                    sourceCooldownUntil.remove(source)
+                    return tracks
+                }
+            }
         }
         tripSourceCooldown(source)
         return emptyList()
@@ -256,20 +276,32 @@ class OnlineSearchRepository(
         pageUrl: String,
         html: String
     ): List<SearchTrackCandidate> {
-        val mp3Matches = Regex("""(/[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?|https?://[^\s"'<>]+\.mp3(?:\?[^\s"'<>]*)?)""")
-            .findAll(html)
-            .map { it.value }
+        val urlRegex = Regex(
+            """(?:data-(?:src|url|mp3)|href|src)\s*=\s*["']([^"']*?\.(?:mp3|m4a|aac)(?:\?[^"']*)?)["']""",
+            RegexOption.IGNORE_CASE
+        )
+        val rawUrls = buildList {
+            urlRegex.findAll(html).forEach { add(it.groupValues[1]) }
+            Regex("""(/[^\s"'<>]+\.(?:mp3|m4a|aac)(?:\?[^\s"'<>]*)?|https?://[^\s"'<>]+\.(?:mp3|m4a|aac)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE)
+                .findAll(html).forEach { add(it.value) }
+        }.map { it.replace("&amp;", "&").trim() }
+            .filter { it.isNotBlank() && !it.contains("silence", true) }
             .distinct()
-            .take(15)
-            .toList()
+            .take(18)
 
-        val titleMatches = Regex("""data-title\s*=\s*["']([^"']+)["']""")
+        if (rawUrls.isEmpty()) return emptyList()
+
+        val titleMatches = Regex("""data-(?:title|name)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .findAll(html).map { it.groupValues[1].trim() }.toList()
-        val artistMatches = Regex("""data-artist\s*=\s*["']([^"']+)["']""")
+        val artistMatches = Regex("""data-(?:artist|author)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .findAll(html).map { it.groupValues[1].trim() }.toList()
 
-        return mp3Matches.mapIndexed { idx, rawUrl ->
-            val fullUrl = if (rawUrl.startsWith("http")) rawUrl else "$base$rawUrl"
+        return rawUrls.mapIndexed { idx, rawUrl ->
+            val fullUrl = when {
+                rawUrl.startsWith("http") -> rawUrl
+                rawUrl.startsWith("//") -> "https:$rawUrl"
+                else -> "$base/${rawUrl.trimStart('/')}"
+            }
             val fallbackName = rawUrl.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
             SearchTrackCandidate(
                 title = titleMatches.getOrNull(idx)?.ifBlank { null } ?: fallbackName.ifBlank { "Трек ${idx + 1}" },
@@ -287,7 +319,7 @@ class OnlineSearchRepository(
     }
 
     private fun searchCustomFeed(feedUrl: String, query: String): List<SearchTrackCandidate> = runCatching {
-        val raw = getText(feedUrl)?.trim() ?: return emptyList()
+        val raw = getText(feedUrl, null)?.trim() ?: return emptyList()
         val items = when {
             raw.startsWith("[") -> parseJsonTracks(JSONArray(raw))
             raw.startsWith("{") -> parseJsonTracks(JSONObject(raw).optJSONArray("tracks") ?: JSONArray())
@@ -334,12 +366,23 @@ class OnlineSearchRepository(
             )
         }
 
-    private fun getText(url: String): String? = runCatching {
-        val req = Request.Builder()
+    private fun getText(url: String, referer: String?): String? = runCatching {
+        val builder = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android; Mobile; KLUCH)")
-            .build()
-        client.newCall(req).execute().use { resp -> if (!resp.isSuccessful) null else resp.body?.string() }
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+        if (!referer.isNullOrBlank()) {
+            builder.header("Referer", referer)
+        }
+        client.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val body = resp.body?.string().orEmpty()
+            if (body.length < 120 || body.contains("cf-browser-verification", true) || body.contains("ddos-guard", true)) {
+                return@use null
+            }
+            body
+        }
     }.getOrNull()
 
     fun deduplicateBest(items: List<SearchTrackCandidate>): List<SearchTrackCandidate> =
