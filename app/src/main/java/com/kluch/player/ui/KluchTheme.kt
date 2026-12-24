@@ -6,14 +6,15 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import com.kluch.player.data.KluchThemeId
-import kotlinx.coroutines.delay
 import kotlin.random.Random
 
 data class KluchPalette(
@@ -25,12 +26,12 @@ data class KluchPalette(
     val accent: Color
 )
 
-private data class Flake(
+private class Flake(
     var x: Float,
     var y: Float,
     val radius: Float,
-    val speedY: Float,
-    val driftX: Float,
+    val speedYPerSec: Float,
+    val driftXPerSec: Float,
     val alpha: Float
 )
 
@@ -49,42 +50,54 @@ fun KluchBackdrop(
 ) {
     val palette = paletteFor(theme)
     val flakes = remember {
-        mutableStateListOf<Flake>().apply {
-            repeat(42) {
-                add(
-                    Flake(
-                        x = Random.nextFloat(),
-                        y = Random.nextFloat(),
-                        radius = Random.nextFloat() * 3.2f + 1.4f,
-                        speedY = Random.nextFloat() * 0.008f + 0.003f,
-                        driftX = (Random.nextFloat() - 0.5f) * 0.003f,
-                        alpha = Random.nextFloat() * 0.55f + 0.2f
-                    )
-                )
-            }
+        List(42) {
+            Flake(
+                x = Random.nextFloat(),
+                y = Random.nextFloat(),
+                radius = Random.nextFloat() * 3.0f + 1.4f,
+                speedYPerSec = Random.nextFloat() * 0.14f + 0.06f,
+                driftXPerSec = (Random.nextFloat() - 0.5f) * 0.05f,
+                alpha = Random.nextFloat() * 0.5f + 0.22f
+            )
         }
     }
+    val frameTick = remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(snowEnabled) {
-        while (snowEnabled) {
-            flakes.forEach { f ->
-                f.y += f.speedY
-                f.x += f.driftX
-                if (f.y > 1.05f) {
-                    f.y = -0.05f
-                    f.x = Random.nextFloat()
+        if (!snowEnabled) return@LaunchedEffect
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { now ->
+                if (lastNanos != 0L) {
+                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                    flakes.forEach { f ->
+                        f.y += f.speedYPerSec * dt
+                        f.x += f.driftXPerSec * dt
+                        if (f.y > 1.05f) {
+                            f.y = -0.05f
+                            f.x = Random.nextFloat()
+                        }
+                        if (f.x < 0f) f.x = 1f
+                        if (f.x > 1f) f.x = 0f
+                    }
+                    frameTick.longValue = now
                 }
-                if (f.x < 0f) f.x = 1f
-                if (f.x > 1f) f.x = 0f
+                lastNanos = now
             }
-            delay(33L)
         }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawRect(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
-            if (snowEnabled) {
+        }
+        if (snowEnabled) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { clip = true }
+            ) {
+                val _tick = frameTick.longValue
                 flakes.forEach { f ->
                     drawCircle(
                         color = Color.White.copy(alpha = f.alpha),
