@@ -33,6 +33,18 @@ data class MirrorConfig(
     val mp3party: List<String> = listOf("https://mp3party.net")
 )
 
+data class SourceStatusReport(
+    val activeSources: List<String> = emptyList(),
+    val cooldownSources: List<String> = emptyList(),
+    val disabledSources: List<String> = emptyList(),
+    val lastMirrorsSyncMs: Long = 0L
+)
+
+data class SearchBatchResult(
+    val tracks: List<SearchTrackCandidate>,
+    val status: SourceStatusReport
+)
+
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -43,7 +55,33 @@ class OnlineSearchRepository(
     @Volatile private var cachedConfig = MirrorConfig()
     @Volatile private var configFetchedAt = 0L
 
-    suspend fun searchAll(
+    fun forceRefreshMirrors() {
+        configFetchedAt = 0L
+    }
+
+    fun currentStatusReport(
+        hitmoEnabled: Boolean,
+        sefonEnabled: Boolean,
+        mp3partyEnabled: Boolean,
+        lastReturnedSources: List<String> = emptyList()
+    ): SourceStatusReport {
+        val now = System.currentTimeMillis()
+        val disabled = buildList {
+            if (!hitmoEnabled) add("HITMO")
+            if (!sefonEnabled) add("SEFON")
+            if (!mp3partyEnabled) add("MP3PARTY")
+        }
+        val cooldown = listOf("HITMO", "SEFON", "MP3PARTY")
+            .filter { it !in disabled && (sourceCooldownUntil[it] ?: 0L) > now }
+        return SourceStatusReport(
+            activeSources = lastReturnedSources.distinct(),
+            cooldownSources = cooldown,
+            disabledSources = disabled,
+            lastMirrorsSyncMs = configFetchedAt
+        )
+    }
+
+    suspend fun searchAllWithStatus(
         query: String,
         localTracks: List<TrackEntity>,
         skipUnder60: Boolean,
@@ -51,18 +89,23 @@ class OnlineSearchRepository(
         mirrorsConfigUrl: String = "",
         hitmoEnabled: Boolean = true,
         sefonEnabled: Boolean = true,
-        mp3partyEnabled: Boolean = true
-    ): List<SearchTrackCandidate> = coroutineScope {
+        mp3partyEnabled: Boolean = true,
+        forceMirrorsSync: Boolean = false
+    ): SearchBatchResult = coroutineScope {
         val q = query.trim()
         val localMatches = localTracks.filter {
             q.isEmpty() || it.title.contains(q, true) || it.artist.contains(q, true)
         }.map { it.toCandidate() }
 
         if (q.isEmpty()) {
-            return@coroutineScope deduplicateBest(localMatches.filter { it.isFullStream })
+            val dedup = deduplicateBest(localMatches.filter { it.isFullStream })
+            return@coroutineScope SearchBatchResult(
+                tracks = dedup,
+                status = currentStatusReport(hitmoEnabled, sefonEnabled, mp3partyEnabled, dedup.map { it.source })
+            )
         }
 
-        val config = refreshMirrorsIfNeeded(mirrorsConfigUrl)
+        val config = refreshMirrorsIfNeeded(mirrorsConfigUrl, forceMirrorsSync)
 
         val customDeferred = async(Dispatchers.IO) {
             if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q) else emptyList()
@@ -77,18 +120,54 @@ class OnlineSearchRepository(
             if (mp3partyEnabled && isSourceReady("MP3PARTY")) searchHtmlCatalog("MP3PARTY", config.mp3party, q) else emptyList()
         }
 
+        val custom = customDeferred.await()
+        val hitmo = hitmoDeferred.await()
+        val sefon = sefonDeferred.await()
+        val mp3party = mp3partyDeferred.await()
+
         val combined = buildList {
             addAll(localMatches)
-            addAll(customDeferred.await())
-            addAll(hitmoDeferred.await())
-            addAll(sefonDeferred.await())
-            addAll(mp3partyDeferred.await())
+            addAll(custom)
+            addAll(hitmo)
+            addAll(sefon)
+            addAll(mp3party)
         }
             .filter { it.isFullStream && !it.streamUrl.isNullOrBlank() }
             .filter { !skipUnder60 || it.durationMs == 0L || it.durationMs >= 60_000L }
 
-        deduplicateBest(combined)
+        val dedup = deduplicateBest(combined)
+        val returnedSources = buildList {
+            if (custom.isNotEmpty()) add("CUSTOM")
+            if (hitmo.isNotEmpty()) add("HITMO")
+            if (sefon.isNotEmpty()) add("SEFON")
+            if (mp3party.isNotEmpty()) add("MP3PARTY")
+            if (localMatches.isNotEmpty()) add("LOCAL")
+        }
+        SearchBatchResult(
+            tracks = dedup,
+            status = currentStatusReport(hitmoEnabled, sefonEnabled, mp3partyEnabled, returnedSources)
+        )
     }
+
+    suspend fun searchAll(
+        query: String,
+        localTracks: List<TrackEntity>,
+        skipUnder60: Boolean,
+        customFeedUrl: String = "",
+        mirrorsConfigUrl: String = "",
+        hitmoEnabled: Boolean = true,
+        sefonEnabled: Boolean = true,
+        mp3partyEnabled: Boolean = true
+    ): List<SearchTrackCandidate> = searchAllWithStatus(
+        query = query,
+        localTracks = localTracks,
+        skipUnder60 = skipUnder60,
+        customFeedUrl = customFeedUrl,
+        mirrorsConfigUrl = mirrorsConfigUrl,
+        hitmoEnabled = hitmoEnabled,
+        sefonEnabled = sefonEnabled,
+        mp3partyEnabled = mp3partyEnabled
+    ).tracks
 
     fun resolveFreshStreamUrl(pageUrl: String?, fallbackUrl: String?): String? {
         if (!pageUrl.isNullOrBlank()) {
@@ -102,9 +181,9 @@ class OnlineSearchRepository(
         return fallbackUrl
     }
 
-    private fun refreshMirrorsIfNeeded(configUrl: String): MirrorConfig {
+    private fun refreshMirrorsIfNeeded(configUrl: String, force: Boolean = false): MirrorConfig {
         val now = System.currentTimeMillis()
-        if (configUrl.isBlank() || now - configFetchedAt < TimeUnit.MINUTES.toMillis(30)) {
+        if (configUrl.isBlank() || (!force && now - configFetchedAt < TimeUnit.MINUTES.toMillis(30))) {
             return cachedConfig
         }
         configFetchedAt = now
