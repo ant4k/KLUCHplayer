@@ -1,6 +1,7 @@
 package com.kluch.player
 
 import android.app.Application
+import androidx.room.Room
 import com.kluch.player.data.KluchDatabase
 import com.kluch.player.data.KluchPrefs
 import com.yausername.youtubedl_android.YoutubeDL
@@ -19,7 +20,13 @@ class KluchApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        database = KluchDatabase.getInstance(this)
+        database = Room.databaseBuilder(
+            this,
+            KluchDatabase::class.java,
+            "kluch.db"
+        )
+            .fallbackToDestructiveMigration()
+            .build()
         prefs = KluchPrefs(this)
 
         appScope.launch {
