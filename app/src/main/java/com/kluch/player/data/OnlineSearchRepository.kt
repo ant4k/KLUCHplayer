@@ -209,7 +209,7 @@ class OnlineSearchRepository(
         emptyList()
     }
 
-    private fun searchYouTubeViaPiped(query: String): List<SearchTrackCandidate> {
+        private fun searchYouTubeViaPiped(query: String): List<SearchTrackCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         for (base in healthyPipedInstances()) {
             val url = "$base/search?q=$encoded&filter=music_songs"
@@ -220,11 +220,57 @@ class OnlineSearchRepository(
                 return tracks
             }
         }
+        val fallback = searchYouTubeViaYtDlp(query)
+        if (fallback.isNotEmpty()) {
+            lastErrorText = ""
+            return fallback
+        }
         if (lastErrorText.isBlank()) {
-            lastErrorText = "Piped не вернул треки"
+            lastErrorText = "Piped вернул HTTP 500 / пустой ответ"
         }
         return emptyList()
     }
+
+    private fun searchYouTubeViaYtDlp(query: String): List<SearchTrackCandidate> = runCatching {
+        val req = YoutubeDLRequest("ytsearch12:$query").apply {
+            addOption("--dump-json")
+            addOption("--no-playlist")
+            addOption("--skip-download")
+        }
+        val resp = YoutubeDL.getInstance().execute(req)
+        resp.out.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") }
+            .mapNotNull { line ->
+                runCatching {
+                    val obj = JSONObject(line)
+                    val videoId = obj.optString("id").takeIf { it.length == 11 } ?: return@runCatching null
+                    val title = obj.optString("title", "Без названия").trim()
+                    val artist = obj.optString("uploader").ifBlank { obj.optString("channel", "YouTube Music") }.trim()
+                    val durationSec = obj.optLong("duration", 0L)
+                    val thumb = obj.optString("thumbnail").ifBlank { null }
+                    SearchTrackCandidate(
+                        title = title,
+                        artist = artist,
+                        genre = "Без жанра",
+                        durationMs = durationSec * 1000L,
+                        source = "YT",
+                        streamUrl = "yt:$videoId",
+                        pageUrl = "https://www.youtube.com/watch?v=$videoId",
+                        artworkUrl = thumb,
+                        bitrateKbps = 160,
+                        isFullStream = true
+                    )
+                }.getOrNull()
+            }
+            .toList()
+    }.getOrElse { e ->
+        if (lastErrorText.isBlank()) {
+            lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
+        }
+        emptyList()
+    }
+
 
     private fun parsePipedSearch(raw: String): List<SearchTrackCandidate> = runCatching {
         val root = JSONObject(raw)
