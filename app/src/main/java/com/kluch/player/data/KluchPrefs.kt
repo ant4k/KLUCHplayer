@@ -4,21 +4,13 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class WavePreset(
-    val id: String,
-    val title: String,
-    val genre: String?,
-    val nightCalm: Boolean,
-    val soundcloudEnabled: Boolean
-)
-
 class KluchPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("kluch_prefs", Context.MODE_PRIVATE)
 
     var theme: KluchThemeId
         get() = runCatching {
-            KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.entries.first().name).orEmpty())
-        }.getOrDefault(KluchThemeId.entries.first())
+            KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.GOLD.name).orEmpty())
+        }.getOrDefault(KluchThemeId.GOLD)
         set(value) = prefs.edit().putString("theme", value.name).apply()
 
     var snowEnabled: Boolean
