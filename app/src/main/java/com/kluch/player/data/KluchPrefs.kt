@@ -7,11 +7,12 @@ import org.json.JSONObject
 class KluchPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("kluch_prefs", Context.MODE_PRIVATE)
 
-    var theme: KluchThemeId
+        var theme: KluchThemeId
         get() = runCatching {
-            KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.GOLD.name).orEmpty())
-        }.getOrDefault(KluchThemeId.GOLD)
+            KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.CLASSIC.name).orEmpty())
+        }.getOrDefault(KluchThemeId.CLASSIC)
         set(value) = prefs.edit().putString("theme", value.name).apply()
+
 
     var snowEnabled: Boolean
         get() = prefs.getBoolean("snow_enabled", true)
