@@ -8,12 +8,30 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +41,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -32,30 +52,40 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,18 +98,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kluch.player.data.KluchThemeId
+import com.kluch.player.data.SearchTrackCandidate
 import com.kluch.player.player.KluchViewModel
 import com.kluch.player.player.SleepTimerMode
 import com.kluch.player.ui.KluchBackdrop
+import com.kluch.player.ui.KluchPalette
 import com.kluch.player.ui.paletteFor
+import kotlinx.coroutines.delay
 
 enum class Screen { HOME, WAVE, OFFLINE, SEARCH, SETTINGS }
 
@@ -105,9 +144,19 @@ private fun formatDuration(ms: Long): String {
     return "%d:%02d".format(min, sec)
 }
 
+private fun sourceBadgeMeta(source: String, accent: Color): Pair<String, Color> = when (source.uppercase()) {
+    "YT" -> "YouTube" to Color(0xFFFF6B6B)
+    "SC" -> "SoundCloud" to Color(0xFFFF9F43)
+    "CUSTOM" -> "Каталог" to Color(0xFF64DFDF)
+    "OFFLINE" -> "Скачано" to Color(0xFF80ED99)
+    "LOCAL" -> "Файл" to Color(0xFFB8C0FF)
+    else -> source to accent
+}
+
 @Composable
 private fun KluchRoot(vm: KluchViewModel) {
     val theme by vm.theme.collectAsState()
+    val palette = paletteFor(theme)
     val snowEnabled by vm.snowEnabled.collectAsState()
     val currentTrack by vm.currentTrack.collectAsState()
     val notice by vm.playerNotice.collectAsState()
@@ -120,53 +169,92 @@ private fun KluchRoot(vm: KluchViewModel) {
 
     LaunchedEffect(notice) {
         if (notice != null) {
-            kotlinx.coroutines.delay(2600L)
+            delay(2800L)
             vm.clearPlayerNotice()
         }
     }
 
     KluchBackdrop(theme = theme, snowEnabled = snowEnabled) {
-        Box(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
-            when (screen) {
-                Screen.HOME -> HomeScreen(
-                    vm = vm,
-                    onOpenSearch = { screen = Screen.SEARCH },
-                    onOpenWave = { vm.startWave(); screen = Screen.WAVE },
-                    onOpenOffline = { screen = Screen.OFFLINE },
-                    onOpenSettings = { screen = Screen.SETTINGS }
-                )
-                Screen.WAVE -> WaveScreen(vm = vm, onBack = { screen = Screen.HOME })
-                Screen.OFFLINE -> OfflineScreen(vm = vm, onBack = { screen = Screen.HOME })
-                Screen.SEARCH -> SearchScreen(vm = vm, onBack = { screen = Screen.HOME })
-                Screen.SETTINGS -> SettingsScreen(vm = vm, onBack = { screen = Screen.HOME })
-            }
-
-            if (notice != null) {
-                Surface(
-                    color = paletteFor(theme).card.copy(alpha = 0.96f),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 56.dp, start = 16.dp, end = 16.dp)
-                ) {
-                    Text(
-                        text = notice.orEmpty(),
-                        color = paletteFor(theme).accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            AnimatedContent(
+                targetState = screen,
+                transitionSpec = {
+                    (fadeIn(tween(240)) + slideInVertically(tween(260)) { it / 18 }) togetherWith
+                        (fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 24 })
+                },
+                label = "screen_transition"
+            ) { currentScreen ->
+                when (currentScreen) {
+                    Screen.HOME -> HomeScreen(
+                        vm = vm,
+                        palette = palette,
+                        onOpenSearch = { screen = Screen.SEARCH },
+                        onOpenWave = { vm.startWave(); screen = Screen.WAVE },
+                        onOpenOffline = { screen = Screen.OFFLINE },
+                        onOpenSettings = { screen = Screen.SETTINGS }
                     )
+                    Screen.WAVE -> WaveScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
+                    Screen.OFFLINE -> OfflineScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
+                    Screen.SEARCH -> SearchScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
+                    Screen.SETTINGS -> SettingsScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
                 }
             }
 
-            if (screen != Screen.WAVE && currentTrack != null && !miniHidden) {
+            AnimatedVisibility(
+                visible = notice != null,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it },
+                exit = fadeOut(tween(160)) + slideOutVertically(tween(160)) { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp, start = 18.dp, end = 18.dp)
+            ) {
+                Surface(
+                    color = palette.card.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                    shadowElevation = 12.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = notice.orEmpty(),
+                            color = palette.text,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = screen != Screen.WAVE && currentTrack != null && !miniHidden,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(260)) { it },
+                exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
                 MiniPlayerDock(
                     vm = vm,
+                    palette = palette,
                     onOpenPlayer = { screen = Screen.WAVE },
-                    onDismiss = { miniHidden = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                    onDismiss = { miniHidden = true }
                 )
             }
         }
@@ -174,32 +262,70 @@ private fun KluchRoot(vm: KluchViewModel) {
 }
 
 @Composable
+private fun GlassCard(
+    palette: KluchPalette,
+    modifier: Modifier = Modifier,
+    radius: Int = 22,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    val shape = RoundedCornerShape(radius.dp)
+    Surface(
+        color = palette.card.copy(alpha = 0.78f),
+        shape = shape,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        modifier = modifier.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SourcePill(label: String, tint: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(tint.copy(alpha = 0.16f))
+            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 private fun MiniPlayerDock(
     vm: KluchViewModel,
+    palette: KluchPalette,
     onOpenPlayer: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    onDismiss: () -> Unit
 ) {
-    val palette = paletteFor(vm.theme.collectAsState().value)
     val track by vm.currentTrack.collectAsState()
     val playing by vm.isPlaying.collectAsState()
     val pos by vm.positionMs.collectAsState()
     val dur by vm.durationMs.collectAsState()
     val t = track ?: return
     var dragAccum by remember { mutableFloatStateOf(0f) }
+    val (badgeLabel, badgeTint) = sourceBadgeMeta(t.source, palette.accent)
 
     Surface(
-        color = palette.card.copy(alpha = 0.97f),
-        shape = RoundedCornerShape(16.dp),
-        modifier = modifier
+        color = palette.card.copy(alpha = 0.94f),
+        shape = RoundedCornerShape(22.dp),
+        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.28f)),
+        shadowElevation = 16.dp,
+        modifier = Modifier
             .fillMaxWidth()
             .pointerInput(t.internalId) {
                 detectVerticalDragGestures(
                     onDragStart = { dragAccum = 0f },
                     onVerticalDrag = { _, dragAmount -> dragAccum += dragAmount },
-                    onDragEnd = {
-                        if (dragAccum > 60f) onDismiss()
-                    }
+                    onDragEnd = { if (dragAccum > 60f) onDismiss() }
                 )
             }
             .clickable(onClick = onOpenPlayer)
@@ -208,21 +334,41 @@ private fun MiniPlayerDock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(palette.accent.copy(alpha = 0.35f), palette.bgBottom.copy(alpha = 0.9f))
+                            )
+                        )
+                        .border(1.dp, palette.accent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                ) {
+                    Icon(Icons.Rounded.Key, contentDescription = null, tint = palette.accent, modifier = Modifier.size(22.dp))
+                }
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        t.title,
-                        color = palette.text,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            t.title,
+                            color = palette.text,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        SourcePill(badgeLabel, badgeTint)
+                    }
                     Text(
                         "${t.artist} · ${formatDuration(pos)} / ${formatDuration(if (dur > 0) dur else t.durationMs)}",
                         color = palette.muted,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -231,7 +377,8 @@ private fun MiniPlayerDock(
                     Icon(
                         if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = "Пауза/Пуск",
-                        tint = palette.accent
+                        tint = palette.accent,
+                        modifier = Modifier.size(26.dp)
                     )
                 }
                 IconButton(onClick = { vm.nextTrack() }) {
@@ -242,7 +389,8 @@ private fun MiniPlayerDock(
             LinearProgressIndicator(
                 progress = { progress },
                 color = palette.accent,
-                trackColor = palette.bgBottom,
+                trackColor = Color.White.copy(alpha = 0.08f),
+                strokeCap = StrokeCap.Round,
                 modifier = Modifier.fillMaxWidth().height(3.dp)
             )
         }
@@ -252,50 +400,115 @@ private fun MiniPlayerDock(
 @Composable
 private fun HomeScreen(
     vm: KluchViewModel,
+    palette: KluchPalette,
     onOpenSearch: () -> Unit,
     onOpenWave: () -> Unit,
     onOpenOffline: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val palette = paletteFor(vm.theme.collectAsState().value)
     val selectedGenre by vm.selectedGenre.collectAsState()
     val isOnline by vm.isOnline.collectAsState()
+    val waveReason by vm.waveReason.collectAsState()
+    val tracks by vm.allTracks.collectAsState()
+    val offlineCount = remember(tracks) { tracks.count { (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever } }
 
-    Box(modifier = Modifier.fillMaxSize().padding(20.dp)) {
+    val infinite = rememberInfiniteTransition(label = "wave_aura")
+    val auraScale by infinite.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "aura_scale"
+    )
+    val auraAlpha by infinite.animateFloat(
+        initialValue = 0.18f,
+        targetValue = 0.42f,
+        animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "aura_alpha"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(bottom = 86.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("KLUCH", color = palette.accent, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!isOnline) {
-                    Text("Офлайн", color = Color(0xFFFFB3B2), fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.accent.copy(alpha = 0.16f))
+                        .border(1.dp, palette.accent.copy(alpha = 0.4f), RoundedCornerShape(11.dp))
+                ) {
+                    Icon(Icons.Rounded.Key, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onOpenSearch) {
-                    Icon(Icons.Rounded.Search, contentDescription = "Поиск", tint = palette.text)
+                Column {
+                    Text("KLUCH", color = palette.accent, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.5.sp)
+                    Text(
+                        if (isOnline) "YouTube · SoundCloud · M3U" else "Нет сети · офлайн-режим",
+                        color = if (isOnline) palette.muted else Color(0xFFFFB3B2),
+                        fontSize = 10.sp
+                    )
+                }
+            }
+            GlassCard(palette = palette, radius = 999, onClick = onOpenSearch) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Rounded.Search, contentDescription = "Поиск", tint = palette.accent, modifier = Modifier.size(18.dp))
+                    Text("Поиск", color = palette.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        Column(
-            modifier = Modifier.align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+        Spacer(Modifier.weight(1f))
+
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(268.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(258.dp)
+                    .scale(auraScale)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(palette.accent.copy(alpha = auraAlpha), Color.Transparent)
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .size(226.dp)
+                    .clip(CircleShape)
+                    .border(1.5.dp, palette.accent.copy(alpha = 0.35f), CircleShape)
+            )
             Surface(
                 onClick = onOpenWave,
                 shape = CircleShape,
                 color = palette.accent,
+                shadowElevation = 24.dp,
                 modifier = Modifier.size(204.dp)
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier.background(Brush.radialGradient(listOf(Color(0xFFFFE693), palette.accent)))
+                    modifier = Modifier.background(
+                        Brush.radialGradient(listOf(Color(0xFFFFF0B8), palette.accent))
+                    )
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("ВОЛНА", color = Color(0xFF141109), fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = Color(0xFF141109), modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.height(4.dp))
+                        Text("ВОЛНА", color = Color(0xFF141109), fontSize = 25.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Text(
-                            selectedGenre ?: "Вразброс",
+                            selectedGenre ?: "По вкусу",
                             color = Color(0xCC141109),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
@@ -303,37 +516,83 @@ private fun HomeScreen(
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
-            Text("Тап — включить жанр, второй тап — выключить", color = palette.muted, fontSize = 12.sp)
-            Spacer(Modifier.height(10.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(GENRES) { g ->
-                    FilterChip(
-                        selected = selectedGenre == g,
-                        onClick = { vm.toggleGenre(g) },
-                        label = { Text(g) }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = waveReason,
+            color = palette.muted,
+            fontSize = 12.sp,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(Modifier.height(18.dp))
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp)
+        ) {
+            items(GENRES) { g ->
+                val active = selectedGenre == g
+                FilterChip(
+                    selected = active,
+                    onClick = { vm.toggleGenre(g) },
+                    label = { Text(g, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.card.copy(alpha = 0.72f),
+                        labelColor = palette.text,
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = Color(0xFF141109)
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = active,
+                        borderColor = Color.White.copy(alpha = 0.12f),
+                        selectedBorderColor = palette.accent
                     )
-                }
+                )
             }
         }
 
+        Spacer(Modifier.weight(1f))
+
         Row(
-            modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(bottom = 72.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            TextButton(onClick = onOpenOffline) {
-                Text("Офлайн", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            GlassCard(palette = palette, radius = 18, modifier = Modifier.weight(1f), onClick = onOpenOffline) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = palette.accent)
+                    Column {
+                        Text("Офлайн", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("$offlineCount треков", color = palette.muted, fontSize = 11.sp)
+                    }
+                }
             }
-            TextButton(onClick = onOpenSettings) {
-                Text("Настройки", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            GlassCard(palette = palette, radius = 18, modifier = Modifier.weight(1f), onClick = onOpenSettings) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Settings, contentDescription = null, tint = palette.accent)
+                    Column {
+                        Text("Настройки", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("Темы и источники", color = palette.muted, fontSize = 11.sp)
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
-    val palette = paletteFor(vm.theme.collectAsState().value)
+private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> Unit) {
     val track by vm.currentTrack.collectAsState()
     val playing by vm.isPlaying.collectAsState()
     val pos by vm.positionMs.collectAsState()
@@ -345,34 +604,65 @@ private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
     val timerLeft by vm.sleepTimerRemainingMs.collectAsState()
     var showQueue by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("МОЯ ВОЛНА", color = palette.accent, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
-                Text(reason, color = palette.muted, fontSize = 11.sp)
+    val infinite = rememberInfiniteTransition(label = "disc_spin")
+    val spinDeg by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(24000, easing = LinearEasing), RepeatMode.Restart),
+        label = "spin_deg"
+    )
+    val artScale by animateFloatAsState(if (playing) 1f else 0.94f, tween(350), label = "art_scale")
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) { Text("Назад", color = palette.muted, fontWeight = FontWeight.SemiBold) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                Text("МОЯ ВОЛНА", color = palette.accent, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, letterSpacing = 1.2.sp)
+                Text(reason, color = palette.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             IconButton(onClick = { showQueue = !showQueue }) {
-                Icon(Icons.Rounded.PlaylistPlay, contentDescription = "Очередь", tint = if (showQueue) palette.accent else palette.text)
+                Icon(
+                    Icons.Rounded.PlaylistPlay,
+                    contentDescription = "Очередь",
+                    tint = if (showQueue) palette.accent else palette.text
+                )
             }
         }
 
         if (showQueue) {
             Text("Далее в очереди (${queue.size})", color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-            Spacer(Modifier.height(8.dp))
-            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 itemsIndexed(queue) { index, item ->
-                    Surface(
-                        color = palette.card,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable {
+                    val (badge, tint) = sourceBadgeMeta(item.source, palette.accent)
+                    GlassCard(
+                        palette = palette,
+                        radius = 16,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
                             vm.jumpToQueueIndex(index)
                             showQueue = false
                         }
                     ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Text("${index + 1}. ${item.title}", color = palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${item.artist} · ${item.source}", color = palette.muted, fontSize = 11.sp)
+                        Row(
+                            modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${index + 1}. ${item.title}", color = palette.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.artist, color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            SourcePill(badge, tint)
                         }
                     }
                 }
@@ -380,68 +670,169 @@ private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
             return
         }
 
-        Spacer(Modifier.height(14.dp))
-        Surface(color = palette.card, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().height(175.dp)) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(Icons.Rounded.Key, null, tint = palette.accent, modifier = Modifier.size(72.dp))
+        Spacer(Modifier.height(12.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(228.dp)
+                .graphicsLayer { scaleX = artScale; scaleY = artScale }
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(214.dp)
+                    .clip(RoundedCornerShape(36.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                palette.accent.copy(alpha = 0.28f),
+                                palette.card.copy(alpha = 0.92f),
+                                palette.bgBottom
+                            )
+                        )
+                    )
+                    .border(1.5.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(36.dp))
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(112.dp)
+                    .rotate(if (playing) spinDeg else 0f)
+                    .clip(CircleShape)
+                    .background(palette.accent.copy(alpha = 0.14f))
+                    .border(1.dp, palette.accent.copy(alpha = 0.5f), CircleShape)
+            ) {
+                Icon(Icons.Rounded.Key, contentDescription = null, tint = palette.accent, modifier = Modifier.size(54.dp))
             }
         }
 
-        Spacer(Modifier.height(18.dp))
-        Text(track?.title ?: "Нажми «Вперёд»", color = palette.text, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 2)
-        Text("${track?.artist ?: "KLUCH"} · ${track?.source ?: ""}", color = palette.muted, fontSize = 14.sp)
+        Spacer(Modifier.height(16.dp))
+        track?.let { t ->
+            val (badge, tint) = sourceBadgeMeta(t.source, palette.accent)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SourcePill(badge, tint)
+                if (t.score > 0) {
+                    Text("Рейтинг +${t.score}", color = palette.muted, fontSize = 11.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        Text(
+            track?.title ?: "Запускаю волну...",
+            color = palette.text,
+            fontSize = 23.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            track?.artist ?: "KLUCH",
+            color = palette.muted,
+            fontSize = 15.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         val total = if (dur > 0) dur else (track?.durationMs ?: 0L)
         Slider(
             value = if (total > 0) (pos.toFloat() / total).coerceIn(0f, 1f) else 0f,
-            onValueChange = { if (total > 0) vm.seekTo((it * total).toLong()) }
+            onValueChange = { if (total > 0) vm.seekTo((it * total).toLong()) },
+            colors = SliderDefaults.colors(
+                thumbColor = palette.accent,
+                activeTrackColor = palette.accent,
+                inactiveTrackColor = Color.White.copy(alpha = 0.14f)
+            )
         )
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(formatDuration(pos), color = palette.muted, fontSize = 12.sp)
             Text(formatDuration(total), color = palette.muted, fontSize = 12.sp)
         }
 
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { vm.prevTrack() }) { Icon(Icons.Rounded.SkipPrevious, null, tint = palette.text, modifier = Modifier.size(38.dp)) }
-            Button(
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = { vm.prevTrack() }, modifier = Modifier.size(56.dp)) {
+                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Назад", tint = palette.text, modifier = Modifier.size(40.dp))
+            }
+            Surface(
                 onClick = { vm.togglePlayPause() },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
                 shape = CircleShape,
-                modifier = Modifier.size(72.dp)
+                color = palette.accent,
+                shadowElevation = 18.dp,
+                modifier = Modifier.size(78.dp)
             ) {
-                Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, tint = Color.Black, modifier = Modifier.size(34.dp))
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = "Пауза/Пуск",
+                        tint = Color(0xFF141109),
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
             }
-            IconButton(onClick = { vm.nextTrack() }) { Icon(Icons.Rounded.SkipNext, null, tint = palette.text, modifier = Modifier.size(38.dp)) }
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { track?.let(vm::downloadTrack) }) {
-                Icon(if (track?.isDownloaded == true) Icons.Rounded.Check else Icons.Rounded.Download, null, tint = palette.accent)
-                Text(if (track?.isDownloaded == true) " Скачано" else " Скачать", color = palette.text)
-            }
-            TextButton(onClick = { vm.hideCurrentForever() }) { Text("Не включать", color = palette.muted) }
-            IconButton(onClick = { vm.toggleLike() }) {
-                Icon(if (track?.liked == true) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, null, tint = palette.accent)
+            IconButton(onClick = { vm.nextTrack() }, modifier = Modifier.size(56.dp)) {
+                Icon(Icons.Rounded.SkipNext, contentDescription = "Следующий", tint = palette.text, modifier = Modifier.size(40.dp))
             }
         }
 
+        Spacer(Modifier.height(10.dp))
+        GlassCard(palette = palette, radius = 18, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { track?.let(vm::downloadTrack) }) {
+                    Icon(
+                        if (track?.isDownloaded == true) Icons.Rounded.Check else Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (track?.isDownloaded == true) "Скачано" else "Скачать", color = palette.text, fontSize = 13.sp)
+                }
+                TextButton(onClick = { vm.hideCurrentForever() }) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = palette.muted, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Скрыть", color = palette.muted, fontSize = 13.sp)
+                }
+                IconButton(onClick = { vm.toggleLike() }) {
+                    Icon(
+                        if (track?.liked == true) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = "Лайк",
+                        tint = if (track?.liked == true) Color(0xFFFF6B6B) else palette.accent
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = palette.muted, modifier = Modifier.size(16.dp))
+            Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
             Text(
-                if (timerMode == SleepTimerMode.OFF) "Таймер сна:"
+                if (timerMode == SleepTimerMode.OFF) "Таймер сна"
                 else if (timerMode == SleepTimerMode.END_OF_TRACK) "Сон: в конце трека"
                 else "Сон: ${formatDuration(timerLeft)}",
                 color = palette.muted,
                 fontSize = 12.sp
             )
         }
+        Spacer(Modifier.height(4.dp))
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(SleepTimerMode.entries) { mode ->
                 FilterChip(
                     selected = timerMode == mode,
                     onClick = { vm.setSleepTimer(mode) },
-                    label = { Text(mode.label, fontSize = 11.sp) }
+                    label = { Text(mode.label, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = Color(0xFF141109)
+                    )
                 )
             }
         }
@@ -455,7 +846,11 @@ private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
                         vm.toggleGenre(g)
                         vm.startWave()
                     },
-                    label = { Text(g) }
+                    label = { Text(g) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = Color(0xFF141109)
+                    )
                 )
             }
         }
@@ -463,35 +858,41 @@ private fun WaveScreen(vm: KluchViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun OfflineScreen(vm: KluchViewModel, onBack: () -> Unit) {
-    val palette = paletteFor(vm.theme.collectAsState().value)
+private fun OfflineScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> Unit) {
     val tracks by vm.allTracks.collectAsState()
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.scanFolder(uri)
     }
     val offlineList = tracks.filter { (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever }
 
-    Column(modifier = Modifier.fillMaxSize().padding(20.dp).padding(bottom = 78.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp).padding(bottom = 86.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
-            Text("Офлайн (без жанров)", color = palette.text, fontWeight = FontWeight.Bold)
-            TextButton(onClick = { folderLauncher.launch(null) }) { Text("Папка", color = palette.accent) }
+            Text("Офлайн-библиотека", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+            TextButton(onClick = { folderLauncher.launch(null) }) { Text("Папка", color = palette.accent, fontWeight = FontWeight.Bold) }
         }
-        Spacer(Modifier.height(12.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(offlineList) { t ->
-                Surface(
-                    color = palette.card,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth().clickable { vm.playOfflineTrack(t, offlineList) }
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(t.title, color = palette.text)
-                        Text(
-                            "${t.artist} · ${if (t.isDownloaded) "Скачано" else "Локальный файл"} · ${formatDuration(t.durationMs)}",
-                            color = palette.muted,
-                            fontSize = 12.sp
-                        )
+        Spacer(Modifier.height(10.dp))
+        if (offlineList.isEmpty()) {
+            GlassCard(palette = palette, radius = 20, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = palette.muted, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(8.dp))
+                    Text("Пока пусто", color = palette.text, fontWeight = FontWeight.Bold)
+                    Text("Нажми «Папка», чтобы добавить локальные треки, или скачай их из поиска.", color = palette.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                }
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(offlineList) { t ->
+                    val (badge, tint) = sourceBadgeMeta(if (t.isDownloaded) "OFFLINE" else "LOCAL", palette.accent)
+                    GlassCard(palette = palette, radius = 16, modifier = Modifier.fillMaxWidth(), onClick = { vm.playOfflineTrack(t, offlineList) }) {
+                        Row(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(t.title, color = palette.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${t.artist} · ${formatDuration(t.durationMs)}", color = palette.muted, fontSize = 12.sp, maxLines = 1)
+                            }
+                            SourcePill(badge, tint)
+                        }
                     }
                 }
             }
@@ -500,8 +901,7 @@ private fun OfflineScreen(vm: KluchViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
-    val palette = paletteFor(vm.theme.collectAsState().value)
+private fun SearchScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> Unit) {
     val results by vm.searchResults.collectAsState()
     val searching by vm.isSearching.collectAsState()
     val status by vm.sourceStatus.collectAsState()
@@ -515,42 +915,59 @@ private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
             (query.isBlank() || it.title.contains(query, true) || it.artist.contains(query, true))
     }
 
-    Column(modifier = Modifier.fillMaxSize().imePadding().padding(20.dp).padding(bottom = 78.dp)) {
+    Column(modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 20.dp, vertical = 12.dp).padding(bottom = 86.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
-            Text("Поиск (hitmo / sefon / mp3party)", color = palette.text, fontWeight = FontWeight.Bold)
+            Text("Поиск", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
         }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it; vm.searchQuery(it) },
-            placeholder = { Text("Песня или автор...") },
+            placeholder = { Text("Песня, артист или ремикс...") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.accent) },
+            shape = RoundedCornerShape(18.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = palette.accent,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
+                focusedTextColor = palette.text,
+                unfocusedTextColor = palette.text
+            ),
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
-        val statusText = buildList {
-            if (status.activeSources.isNotEmpty()) add("Ответили: ${status.activeSources.joinToString()}")
-            if (status.cooldownSources.isNotEmpty()) add("Пауза/антибот: ${status.cooldownSources.joinToString()}")
-            if (status.disabledSources.isNotEmpty()) add("Выкл: ${status.disabledSources.joinToString()}")
-        }.joinToString(" · ")
-        if (statusText.isNotBlank()) {
-            Text(statusText, color = palette.muted, fontSize = 11.sp)
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            status.activeSources.forEach { src ->
+                val (label, tint) = sourceBadgeMeta(src, palette.accent)
+                SourcePill(label, tint)
+            }
+            if (status.lastError.isNotBlank()) {
+                Text(status.lastError, color = Color(0xFFFFB3B2), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Треки", "Офлайн").forEach { item ->
-                FilterChip(selected = tab == item, onClick = { tab = item }, label = { Text(item) })
+                FilterChip(
+                    selected = tab == item,
+                    onClick = { tab = item },
+                    label = { Text(item) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = Color(0xFF141109)
+                    )
+                )
             }
         }
         Spacer(Modifier.height(8.dp))
         if (searching && tab != "Офлайн") {
-            CircularProgressIndicator(color = palette.accent, modifier = Modifier.align(Alignment.CenterHorizontally))
+            LinearProgressIndicator(color = palette.accent, trackColor = Color.Transparent, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
         }
         if (tab == "Офлайн") {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(offlineMatches) { t ->
-                    Surface(color = palette.card, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { vm.playOfflineTrack(t, offlineMatches) }) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(t.title, color = palette.text)
+                    GlassCard(palette = palette, radius = 16, modifier = Modifier.fillMaxWidth(), onClick = { vm.playOfflineTrack(t, offlineMatches) }) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(t.title, color = palette.text, fontWeight = FontWeight.Bold)
                             Text(t.artist, color = palette.muted, fontSize = 12.sp)
                         }
                     }
@@ -558,16 +975,21 @@ private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(results) { item ->
-                    Surface(
-                        color = palette.card,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { vm.playSearchCandidate(item, results) }
-                    ) {
-                        Row(modifier = Modifier.padding(12.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                items(results) { item: SearchTrackCandidate ->
+                    val (badge, tint) = sourceBadgeMeta(item.source, palette.accent)
+                    GlassCard(palette = palette, radius = 16, modifier = Modifier.fillMaxWidth(), onClick = { vm.playSearchCandidate(item, results) }) {
+                        Row(
+                            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, color = palette.text, fontWeight = FontWeight.Medium)
-                                Text("${item.artist} · ${item.source} · ${formatDuration(item.durationMs)}", color = palette.muted, fontSize = 12.sp)
+                                Text(item.title, color = palette.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(3.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SourcePill(badge, tint)
+                                    Text("${item.artist} · ${formatDuration(item.durationMs)}", color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                             IconButton(onClick = { vm.enqueueNextCandidate(item) }) {
                                 Icon(Icons.Rounded.PlaylistPlay, contentDescription = "Играть дальше", tint = palette.text)
@@ -577,7 +999,7 @@ private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
                                     Icon(Icons.Rounded.Download, contentDescription = "Скачать", tint = palette.accent)
                                 }
                             } else {
-                                Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent)
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.padding(horizontal = 12.dp))
                             }
                         }
                     }
@@ -588,108 +1010,117 @@ private fun SearchScreen(vm: KluchViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SettingsScreen(vm: KluchViewModel, onBack: () -> Unit) {
+private fun SettingsScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> Unit) {
     val theme by vm.theme.collectAsState()
-    val palette = paletteFor(theme)
     val snow by vm.snowEnabled.collectAsState()
     val nightCalm by vm.nightCalmMode.collectAsState()
-    val status by vm.sourceStatus.collectAsState()
+    val soundcloudOn by vm.soundcloudEnabled.collectAsState()
     var skipUnder60 by remember { mutableStateOf(vm.prefs.skipUnder60Sec) }
     var mobileGb by remember { mutableStateOf(vm.prefs.mobileBufferGb.toString()) }
     var wifiGb by remember { mutableStateOf(vm.prefs.wifiBufferGb.toString()) }
     var feedUrl by remember { mutableStateOf(vm.prefs.customFeedUrl) }
-    var mirrorsUrl by remember { mutableStateOf(vm.prefs.mirrorsConfigUrl) }
-    var hitmoOn by remember { mutableStateOf(vm.prefs.hitmoEnabled) }
-    var sefonOn by remember { mutableStateOf(vm.prefs.sefonEnabled) }
-    var mp3partyOn by remember { mutableStateOf(vm.prefs.mp3partyEnabled) }
 
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 96.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .padding(bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
-            Text("Настройки", color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Настройки", color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
         }
 
-        Text("Тема", color = palette.muted)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(KluchThemeId.entries) { item ->
-                FilterChip(selected = theme == item, onClick = { vm.selectTheme(item) }, label = { Text(item.title) })
+        GlassCard(palette = palette, radius = 20, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Оформление", color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(KluchThemeId.entries) { item ->
+                        FilterChip(
+                            selected = theme == item,
+                            onClick = { vm.selectTheme(item) },
+                            label = { Text(item.title) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = palette.accent,
+                                selectedLabelColor = Color(0xFF141109)
+                            )
+                        )
+                    }
+                }
+                SwitchRow("Снег на фоне", snow, palette) { vm.toggleSnow(it) }
+                SwitchRow("Ночной спокойный режим (23:00–06:00)", nightCalm, palette) { vm.toggleNightCalmMode(it) }
             }
         }
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Снег на фоне", color = palette.text)
-            Switch(checked = snow, onCheckedChange = { vm.toggleSnow(it) })
+        GlassCard(palette = palette, radius = 20, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Источники и эфир", color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                SwitchRow("SoundCloud (через yt-dlp)", soundcloudOn, palette) { vm.toggleSoundCloud(it) }
+                SwitchRow("Пропускать короче 60 сек", skipUnder60, palette) {
+                    skipUnder60 = it
+                    vm.prefs.skipUnder60Sec = it
+                }
+                OutlinedTextField(
+                    value = feedUrl,
+                    onValueChange = { feedUrl = it; vm.prefs.customFeedUrl = it },
+                    label = { Text("Свой JSON/M3U каталог (Raw-ссылка)") },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Ночной спокойный режим (23:00–06:00)", color = palette.text, modifier = Modifier.weight(1f))
-            Switch(checked = nightCalm, onCheckedChange = { vm.toggleNightCalmMode(it) })
+
+        GlassCard(palette = palette, radius = 20, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Кэш и библиотека", color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = mobileGb,
+                        onValueChange = { mobileGb = it; it.toIntOrNull()?.let { n -> vm.prefs.mobileBufferGb = n } },
+                        label = { Text("Моб. (ГБ)") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = wifiGb,
+                        onValueChange = { wifiGb = it; it.toIntOrNull()?.let { n -> vm.prefs.wifiBufferGb = n } },
+                        label = { Text("Wi-Fi (ГБ)") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Button(
+                    onClick = { vm.restoreHiddenTracks() },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent.copy(alpha = 0.18f), contentColor = palette.accent),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Вернуть скрытые треки", fontWeight = FontWeight.Bold)
+                }
+            }
         }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Пропускать короче 60 сек", color = palette.text, modifier = Modifier.weight(1f))
-            Switch(
-                checked = skipUnder60,
-                onCheckedChange = { skipUnder60 = it; vm.prefs.skipUnder60Sec = it }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: String, checked: Boolean, palette: KluchPalette, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = palette.text, fontSize = 14.sp, modifier = Modifier.weight(1f).padding(end = 12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF141109),
+                checkedTrackColor = palette.accent
             )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(
-                value = mobileGb,
-                onValueChange = { mobileGb = it; it.toIntOrNull()?.let { n -> vm.prefs.mobileBufferGb = n } },
-                label = { Text("Буфер моб. (ГБ)") },
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedTextField(
-                value = wifiGb,
-                onValueChange = { wifiGb = it; it.toIntOrNull()?.let { n -> vm.prefs.wifiBufferGb = n } },
-                label = { Text("Буфер Wi-Fi (ГБ)") },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Text("Источники и авто-зеркала", color = palette.accent, fontWeight = FontWeight.Bold)
-        if (status.cooldownSources.isNotEmpty()) {
-            Text("В кулдауне/антиботе: ${status.cooldownSources.joinToString()}", color = Color(0xFFFFB3B2), fontSize = 12.sp)
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("music.hitmo.net", color = palette.text)
-            Switch(checked = hitmoOn, onCheckedChange = { hitmoOn = it; vm.prefs.hitmoEnabled = it })
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("sefon.pro", color = palette.text)
-            Switch(checked = sefonOn, onCheckedChange = { sefonOn = it; vm.prefs.sefonEnabled = it })
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("mp3party.net", color = palette.text)
-            Switch(checked = mp3partyOn, onCheckedChange = { mp3partyOn = it; vm.prefs.mp3partyEnabled = it })
-        }
-                Button(onClick = { vm.resetSourceCooldowns() }) {
-            Text("Сбросить кулдаун сайтов")
-        }
-
-
-        OutlinedTextField(
-            value = mirrorsUrl,
-            onValueChange = { mirrorsUrl = it; vm.prefs.mirrorsConfigUrl = it },
-            label = { Text("JSON-конфиг зеркал (если сменились домены)") },
-            modifier = Modifier.fillMaxWidth()
         )
-        Button(onClick = { vm.refreshMirrorsNow() }) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null)
-            Text(" Обновить зеркала сейчас")
-        }
-        OutlinedTextField(
-            value = feedUrl,
-            onValueChange = { feedUrl = it; vm.prefs.customFeedUrl = it },
-            label = { Text("Свой JSON/M3U каталог (необязательно)") },
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Button(onClick = { vm.restoreHiddenTracks() }) {
-            Text("Вернуть скрытые треки")
-        }
     }
 }
