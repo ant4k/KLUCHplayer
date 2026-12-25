@@ -1,60 +1,92 @@
 package com.kluch.player.data
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 
-enum class KluchThemeId(val title: String) {
-    CLASSIC("Классика"),
-    NIGHT("Ночь"),
-    SUNSET("Закат"),
-    WINTER("Зима")
-}
+data class WavePreset(
+    val id: String,
+    val title: String,
+    val genre: String?,
+    val nightCalm: Boolean,
+    val soundcloudEnabled: Boolean
+)
 
 class KluchPrefs(context: Context) {
-    private val sp = context.getSharedPreferences("kluch_settings", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("kluch_prefs", Context.MODE_PRIVATE)
 
     var theme: KluchThemeId
         get() = runCatching {
-            KluchThemeId.valueOf(sp.getString("theme", KluchThemeId.CLASSIC.name)!!)
-        }.getOrDefault(KluchThemeId.CLASSIC)
-        set(value) = sp.edit().putString("theme", value.name).apply()
+            KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.entries.first().name).orEmpty())
+        }.getOrDefault(KluchThemeId.entries.first())
+        set(value) = prefs.edit().putString("theme", value.name).apply()
 
     var snowEnabled: Boolean
-        get() = sp.getBoolean("snow_enabled", true)
-        set(value) = sp.edit().putBoolean("snow_enabled", value).apply()
+        get() = prefs.getBoolean("snow_enabled", true)
+        set(value) = prefs.edit().putBoolean("snow_enabled", value).apply()
 
     var nightCalmMode: Boolean
-        get() = sp.getBoolean("night_calm_mode", true)
-        set(value) = sp.edit().putBoolean("night_calm_mode", value).apply()
+        get() = prefs.getBoolean("night_calm_mode", false)
+        set(value) = prefs.edit().putBoolean("night_calm_mode", value).apply()
 
     var skipUnder60Sec: Boolean
-        get() = sp.getBoolean("skip_under_60", true)
-        set(value) = sp.edit().putBoolean("skip_under_60", value).apply()
+        get() = prefs.getBoolean("skip_under_60_sec", true)
+        set(value) = prefs.edit().putBoolean("skip_under_60_sec", value).apply()
 
     var mobileBufferGb: Int
-        get() = sp.getInt("mobile_buffer_gb", 2)
-        set(value) = sp.edit().putInt("mobile_buffer_gb", value.coerceIn(1, 20)).apply()
+        get() = prefs.getInt("mobile_buffer_gb", 2)
+        set(value) = prefs.edit().putInt("mobile_buffer_gb", value.coerceAtLeast(1)).apply()
 
     var wifiBufferGb: Int
-        get() = sp.getInt("wifi_buffer_gb", 5)
-        set(value) = sp.edit().putInt("wifi_buffer_gb", value.coerceIn(1, 50)).apply()
+        get() = prefs.getInt("wifi_buffer_gb", 8)
+        set(value) = prefs.edit().putInt("wifi_buffer_gb", value.coerceAtLeast(1)).apply()
 
     var customFeedUrl: String
-        get() = sp.getString("custom_feed_url", "") ?: ""
-        set(value) = sp.edit().putString("custom_feed_url", value.trim()).apply()
+        get() = prefs.getString("custom_feed_url", "").orEmpty()
+        set(value) = prefs.edit().putString("custom_feed_url", value.trim()).apply()
 
-    var mirrorsConfigUrl: String
-        get() = sp.getString("mirrors_config_url", "") ?: ""
-        set(value) = sp.edit().putString("mirrors_config_url", value.trim()).apply()
+    fun getWavePresets(): List<WavePreset> {
+        val raw = prefs.getString("wave_presets", null) ?: return defaultPresets()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    add(
+                        WavePreset(
+                            id = obj.optString("id"),
+                            title = obj.optString("title"),
+                            genre = obj.optString("genre").ifBlank { null },
+                            nightCalm = obj.optBoolean("nightCalm", false),
+                            soundcloudEnabled = obj.optBoolean("soundcloudEnabled", true)
+                        )
+                    )
+                }
+            }.ifEmpty { defaultPresets() }
+        }.getOrElse { defaultPresets() }
+    }
 
-    var hitmoEnabled: Boolean
-        get() = sp.getBoolean("src_hitmo", true)
-        set(value) = sp.edit().putBoolean("src_hitmo", value).apply()
+    fun saveWavePreset(preset: WavePreset) {
+        val current = getWavePresets().filterNot { it.id == preset.id }
+        val updated = listOf(preset) + current.take(7)
+        val arr = JSONArray()
+        updated.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("title", p.title)
+                    put("genre", p.genre ?: "")
+                    put("nightCalm", p.nightCalm)
+                    put("soundcloudEnabled", p.soundcloudEnabled)
+                }
+            )
+        }
+        prefs.edit().putString("wave_presets", arr.toString()).apply()
+    }
 
-    var sefonEnabled: Boolean
-        get() = sp.getBoolean("src_sefon", true)
-        set(value) = sp.edit().putBoolean("src_sefon", value).apply()
-
-    var mp3partyEnabled: Boolean
-        get() = sp.getBoolean("src_mp3party", true)
-        set(value) = sp.edit().putBoolean("src_mp3party", value).apply()
+    private fun defaultPresets(): List<WavePreset> = listOf(
+        WavePreset("night_drive", "Ночной драйв", "Ночь", nightCalm = true, soundcloudEnabled = true),
+        WavePreset("clean_chill", "Чилл без SC", "Спокойное", nightCalm = false, soundcloudEnabled = false),
+        WavePreset("wave_mix", "Эфир микс", null, nightCalm = false, soundcloudEnabled = true)
+    )
 }
