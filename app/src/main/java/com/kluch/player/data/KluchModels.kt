@@ -1,11 +1,12 @@
 package com.kluch.player.data
 
 enum class KluchThemeId(val title: String) {
-    GOLD("Золото"),
-    ICE("Лёд"),
-    EMERALD("Изумруд"),
-    ROSE("Закат")
+    CLASSIC("Классика"),
+    NIGHT("Ночь"),
+    SUNSET("Закат"),
+    WINTER("Зима")
 }
+
 
 data class WavePreset(
     val id: String,
