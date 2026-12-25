@@ -12,33 +12,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-
-data class SearchTrackCandidate(
-    val title: String,
-    val artist: String,
-    val genre: String,
-    val durationMs: Long,
-    val source: String,
-    val streamUrl: String?,
-    val pageUrl: String? = null,
-    val artworkUrl: String?,
-    val bitrateKbps: Int,
-    val isFullStream: Boolean,
-    val isLocalOrDownloaded: Boolean = false,
-    val localUri: String? = null,
-    val scoreBonus: Int = 0
-)
-
-data class SourceStatusReport(
-    val activeSources: List<String> = emptyList(),
-    val lastError: String = ""
-)
-
-data class SearchBatchResult(
-    val tracks: List<SearchTrackCandidate>,
-    val status: SourceStatusReport
-)
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -55,7 +30,10 @@ class OnlineSearchRepository(
         "https://pipedapi.tokhmi.xyz"
     )
 
-    @Volatile private var lastErrorText = ""
+    private val instanceCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastErrorText = ""
 
     suspend fun searchAllWithStatus(
         query: String,
@@ -142,8 +120,8 @@ class OnlineSearchRepository(
             }
         }
 
-        for (base in pipedInstances) {
-            val raw = getText("$base/streams/$videoId") ?: continue
+        for (base in healthyPipedInstances()) {
+            val raw = getTextForInstance(base, "$base/streams/$videoId") ?: continue
             val direct = parseBestAudioFromPiped(raw)
             if (!direct.isNullOrBlank()) {
                 lastErrorText = ""
@@ -154,21 +132,40 @@ class OnlineSearchRepository(
         resolveViaYtDlp("https://www.youtube.com/watch?v=$videoId", "YT")
     }
 
-    private fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? = runCatching {
-        val req = YoutubeDLRequest(targetUrl).apply {
-            addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
-            addOption("-g")
-            addOption("--no-playlist")
+    private fun healthyPipedInstances(): List<String> {
+        val now = System.currentTimeMillis()
+        val healthy = pipedInstances.filter { (instanceCooldownUntil[it] ?: 0L) <= now }
+        return healthy.ifEmpty { pipedInstances }
+    }
+
+    private fun markInstanceUnhealthy(base: String) {
+        instanceCooldownUntil[base] = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(3)
+    }
+
+    private fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? {
+        val formats = listOf(
+            "bestaudio[ext=m4a]/bestaudio/best",
+            "bestaudio*/best"
+        )
+        for (fmt in formats) {
+            val resolved = runCatching {
+                val req = YoutubeDLRequest(targetUrl).apply {
+                    addOption("-f", fmt)
+                    addOption("-g")
+                    addOption("--no-playlist")
+                }
+                val resp = YoutubeDL.getInstance().execute(req)
+                resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
+            }.getOrElse { e ->
+                lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
+                null
+            }
+            if (!resolved.isNullOrBlank()) {
+                lastErrorText = ""
+                return resolved
+            }
         }
-        val resp = YoutubeDL.getInstance().execute(req)
-        val resolved = resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
-        if (!resolved.isNullOrBlank()) {
-            lastErrorText = ""
-        }
-        resolved
-    }.getOrElse { e ->
-        lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
-        null
+        return null
     }
 
     private fun searchSoundCloudViaYtDlp(query: String): List<SearchTrackCandidate> = runCatching {
@@ -214,9 +211,9 @@ class OnlineSearchRepository(
 
     private fun searchYouTubeViaPiped(query: String): List<SearchTrackCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        for (base in pipedInstances) {
+        for (base in healthyPipedInstances()) {
             val url = "$base/search?q=$encoded&filter=music_songs"
-            val raw = getText(url) ?: continue
+            val raw = getTextForInstance(base, url) ?: continue
             val tracks = parsePipedSearch(raw)
             if (tracks.isNotEmpty()) {
                 lastErrorText = ""
@@ -382,6 +379,12 @@ class OnlineSearchRepository(
         localUri = localFilePath?.let { "file://$it" } ?: uri,
         scoreBonus = score + (if (liked) 3 else 0)
     )
+
+    private fun getTextForInstance(base: String, url: String): String? {
+        val body = getText(url)
+        if (body == null) markInstanceUnhealthy(base)
+        return body
+    }
 
     private fun getText(url: String): String? = runCatching {
         val req = Request.Builder()
