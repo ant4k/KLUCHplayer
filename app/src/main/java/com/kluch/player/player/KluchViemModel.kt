@@ -123,6 +123,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private var errorRetryDoneForCurrent = false
     private val genreSkipStreaks = mutableMapOf<String, Int>()
     private val suppressedGenres = mutableSetOf<String>()
+    private val lastPlayedMap = mutableMapOf<Long, Long>()
 
     private data class TasteProfile(
         val topArtists: List<String>,
@@ -216,6 +217,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                         if (nextId != null) {
                             viewModelScope.launch {
                                 val next = dao.findById(nextId) ?: return@launch
+                                lastPlayedMap[next.internalId] = System.currentTimeMillis()
                                 _currentTrack.value = next
                                 syncUpcomingQueue()
                                 if (next.needsStreamResolve() && next.streamUrl?.startsWith("http") != true) {
@@ -285,6 +287,8 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun commitListenScore(track: TrackEntity, listenedMs: Long) {
+        val now = System.currentTimeMillis()
+        lastPlayedMap[track.internalId] = now
         val delta = when {
             listenedMs < 15_000L -> 0
             listenedMs <= 60_000L -> 1
@@ -299,7 +303,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             suppressedGenres.remove(track.genre)
         }
         viewModelScope.launch {
-            dao.addListenScore(track.internalId, delta, System.currentTimeMillis())
+            dao.addListenScore(track.internalId, delta, now)
         }
     }
 
@@ -331,7 +335,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
 
         val favorites = valid
             .filter { it.liked || it.score >= 2 }
-            .sortedByDescending { it.lastPlayedAt }
+            .sortedByDescending { t: TrackEntity -> lastPlayedMap[t.internalId] ?: t.internalId }
             .take(10)
 
         return TasteProfile(
@@ -441,12 +445,13 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val topArtistSet = taste.topArtists.map { it.lowercase() }.toSet()
             val twoHoursMs = TimeUnit.HOURS.toMillis(2)
 
-            val ranked = pool.sortedByDescending { t ->
+            val ranked = pool.sortedByDescending { t: TrackEntity ->
                 var s = t.score + (0..8).random()
                 if (t.liked) s += 4
                 if (t.artist.lowercase() in topArtistSet) s += 5
                 if (t.source != "LOCAL" && t.genre in suppressedGenres) s -= 8
-                if (t.lastPlayedAt > 0L && (now - t.lastPlayedAt) < twoHoursMs) s -= 12
+                val lastPlayed = lastPlayedMap[t.internalId] ?: 0L
+                if (lastPlayed > 0L && (now - lastPlayed) < twoHoursMs) s -= 12
                 s
             }
 
@@ -642,6 +647,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val items = refreshed.map { it.toMediaItem() }
             errorRetryDoneForCurrent = false
             sessionStartMs = System.currentTimeMillis()
+            lastPlayedMap[startTrack.internalId] = sessionStartMs
             _currentTrack.value = startTrack
             c.setMediaItems(items, startIndex, 0L)
             c.prepare()
