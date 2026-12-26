@@ -62,6 +62,8 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         .build()
     val prefs = app.prefs
 
+    private data class CachedUrl(val url: String, val cachedAtMs: Long)
+
     val allTracks: StateFlow<List<TrackEntity>> = dao.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -127,11 +129,13 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private var sleepTimerJob: Job? = null
     private var prefetchJob: Job? = null
     private var sessionStartMs: Long = 0L
-    private var errorRetryDoneForCurrent = false
+    private var retryCountForCurrent = 0
     private val genreSkipStreaks = mutableMapOf<String, Int>()
     private val suppressedGenres = mutableSetOf<String>()
     private val lastPlayedMap = mutableMapOf<Long, Long>()
-    private val resolvedUrlCache = ConcurrentHashMap<Long, String>()
+    private val resolvedUrlCache = ConcurrentHashMap<Long, CachedUrl>()
+
+    private val urlCacheTtlMs = TimeUnit.MINUTES.toMillis(25)
 
     private data class TasteProfile(
         val topArtists: List<String>,
@@ -171,8 +175,11 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCurrentWavePreset(title: String? = null) {
         val cleanTitle = title?.trim().orEmpty().ifBlank {
-            listOfNotNull(_selectedGenre.value ?: "Эфир", if (_nightCalmMode.value) "Ночь" else null, if (!_soundcloudEnabled.value) "без SC" else null)
-                .joinToString(" · ")
+            listOfNotNull(
+                _selectedGenre.value ?: "Эфир",
+                if (_nightCalmMode.value) "Ночь" else null,
+                if (!_soundcloudEnabled.value) "без SC" else null
+            ).joinToString(" · ")
         }
         val preset = WavePreset(
             id = UUID.randomUUID().toString(),
@@ -226,6 +233,19 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun getCachedUrl(trackId: Long): String? {
+        val entry = resolvedUrlCache[trackId] ?: return null
+        if (System.currentTimeMillis() - entry.cachedAtMs > urlCacheTtlMs) {
+            resolvedUrlCache.remove(trackId)
+            return null
+        }
+        return entry.url
+    }
+
+    private fun putCachedUrl(trackId: Long, url: String) {
+        resolvedUrlCache[trackId] = CachedUrl(url, System.currentTimeMillis())
+    }
+
     private fun connectController() {
         val token = SessionToken(app, ComponentName(app, KluchPlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
@@ -244,7 +264,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                             _playerNotice.value = "Таймер сна: трек завершён"
                             return
                         }
-                        errorRetryDoneForCurrent = false
+                        retryCountForCurrent = 0
                         sessionStartMs = System.currentTimeMillis()
                         val nextId = mediaItem?.mediaId?.toLongOrNull()
                         if (nextId != null) {
@@ -253,17 +273,22 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                                 lastPlayedMap[next.internalId] = System.currentTimeMillis()
                                 _currentTrack.value = next
                                 syncUpcomingQueue()
+
                                 if (next.needsStreamResolve() && next.streamUrl?.startsWith("http") != true) {
-                                    val cached = resolvedUrlCache[next.internalId]
-                                    val fresh = cached ?: searchRepo.resolveFreshStreamUrl(next.streamUrl, next.pageUrl)
+                                    val fresh = getCachedUrl(next.internalId)
+                                        ?: searchRepo.resolveFreshStreamUrl(next.streamUrl, next.pageUrl)
                                     if (!fresh.isNullOrBlank()) {
-                                        resolvedUrlCache[next.internalId] = fresh
+                                        putCachedUrl(next.internalId, fresh)
                                         dao.updateStreamUrl(next.internalId, fresh)
                                         val updated = next.copy(streamUrl = fresh)
-                                        _currentTrack.value = updated
-                                        replaceMediaItem(currentMediaItemIndex.coerceAtLeast(0), updated.toMediaItem())
-                                        prepare()
-                                        play()
+                                        // Заменяем только если пользователь всё ещё на этом же треке
+                                        if (_currentTrack.value?.internalId == updated.internalId) {
+                                            _currentTrack.value = updated
+                                            val idx = currentMediaItemIndex.coerceAtLeast(0)
+                                            replaceMediaItem(idx, updated.toMediaItem())
+                                            prepare()
+                                            play()
+                                        }
                                     }
                                 }
                             }
@@ -273,19 +298,21 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                     override fun onPlayerError(error: PlaybackException) {
                         val current = _currentTrack.value
                         viewModelScope.launch {
-                            if (current != null && !errorRetryDoneForCurrent && current.localFilePath == null) {
-                                errorRetryDoneForCurrent = true
+                            if (current != null && retryCountForCurrent < 2 && current.localFilePath == null) {
+                                retryCountForCurrent += 1
                                 resolvedUrlCache.remove(current.internalId)
                                 val fresh = searchRepo.resolveFreshStreamUrl(current.streamUrl, current.pageUrl)
                                 if (!fresh.isNullOrBlank() && fresh != current.streamUrl) {
-                                    resolvedUrlCache[current.internalId] = fresh
+                                    putCachedUrl(current.internalId, fresh)
                                     dao.updateStreamUrl(current.internalId, fresh)
                                     val updated = current.copy(streamUrl = fresh)
-                                    _currentTrack.value = updated
-                                    val idx = currentMediaItemIndex.coerceAtLeast(0)
-                                    replaceMediaItem(idx, updated.toMediaItem())
-                                    prepare()
-                                    play()
+                                    if (_currentTrack.value?.internalId == updated.internalId) {
+                                        _currentTrack.value = updated
+                                        val idx = currentMediaItemIndex.coerceAtLeast(0)
+                                        replaceMediaItem(idx, updated.toMediaItem())
+                                        prepare()
+                                        play()
+                                    }
                                     return@launch
                                 }
                             }
@@ -328,11 +355,11 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private fun prefetchNextTrack(next: TrackEntity?) {
         prefetchJob?.cancel()
         if (next == null || !next.needsStreamResolve() || !_isOnline.value) return
-        if (resolvedUrlCache.containsKey(next.internalId)) return
+        if (getCachedUrl(next.internalId) != null) return
         prefetchJob = viewModelScope.launch(Dispatchers.IO) {
             val fresh = searchRepo.resolveFreshStreamUrl(next.streamUrl, next.pageUrl)
             if (!fresh.isNullOrBlank()) {
-                resolvedUrlCache[next.internalId] = fresh
+                putCachedUrl(next.internalId, fresh)
                 dao.updateStreamUrl(next.internalId, fresh)
             }
         }
@@ -627,7 +654,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadTrack(track: TrackEntity) {
         viewModelScope.launch(Dispatchers.IO) {
-            val url = resolvedUrlCache[track.internalId]
+            val url = getCachedUrl(track.internalId)
                 ?: if (!track.needsStreamResolve() && track.streamUrl?.startsWith("http") == true) {
                     track.streamUrl
                 } else {
@@ -641,6 +668,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 val req = Request.Builder().url(url).build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use false
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                        return@use false
+                    }
                     resp.body?.byteStream()?.use { input ->
                         tempFile.outputStream().use { output -> input.copyTo(output) }
                     }
@@ -648,10 +679,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.getOrDefault(false)
 
-            if (ok && tempFile.exists() && tempFile.length() > 1024L) {
+            if (ok && tempFile.exists() && tempFile.length() > 4_096L && !looksLikeHtml(tempFile)) {
                 if (outFile.exists()) outFile.delete()
                 val renamed = tempFile.renameTo(outFile)
-                if (renamed && outFile.exists() && outFile.length() > 1024L) {
+                if (renamed && outFile.exists() && outFile.length() > 4_096L) {
                     dao.markDownloaded(track.internalId, true, outFile.absolutePath, outFile.length())
                     if (_currentTrack.value?.internalId == track.internalId) {
                         _currentTrack.value = dao.findById(track.internalId)
@@ -664,6 +695,16 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             _playerNotice.value = "Не удалось скачать трек"
         }
     }
+
+    private fun looksLikeHtml(file: File): Boolean = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(64)
+            val read = input.read(buf)
+            if (read <= 0) return true
+            val head = String(buf, 0, read, Charsets.UTF_8).trimStart().lowercase()
+            head.startsWith("<!doctype") || head.startsWith("<html")
+        }
+    }.getOrDefault(false)
 
     fun playOfflineTrack(track: TrackEntity, list: List<TrackEntity>) {
         val idx = list.indexOfFirst { it.internalId == track.internalId }.coerceAtLeast(0)
@@ -691,10 +732,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 list.mapIndexed { idx, t ->
                     val isStart = idx == startIndex
                     if (isStart && t.needsStreamResolve() && t.streamUrl?.startsWith("http") != true) {
-                        val fresh = resolvedUrlCache[t.internalId]
+                        val fresh = getCachedUrl(t.internalId)
                             ?: searchRepo.resolveFreshStreamUrl(t.streamUrl, t.pageUrl)
                         if (!fresh.isNullOrBlank()) {
-                            resolvedUrlCache[t.internalId] = fresh
+                            putCachedUrl(t.internalId, fresh)
                             dao.updateStreamUrl(t.internalId, fresh)
                             t.copy(streamUrl = fresh)
                         } else t
@@ -707,7 +748,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val items = refreshed.map { it.toMediaItem() }
-            errorRetryDoneForCurrent = false
+            retryCountForCurrent = 0
             sessionStartMs = System.currentTimeMillis()
             lastPlayedMap[startTrack.internalId] = sessionStartMs
             _currentTrack.value = startTrack
