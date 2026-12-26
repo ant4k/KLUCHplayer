@@ -5,11 +5,14 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -30,7 +33,11 @@ class OnlineSearchRepository(
         "https://pipedapi.tokhmi.xyz"
     )
 
-    private val instanceCooldownUntil = ConcurrentHashMap<String, Long>()
+    // Раздельный кулдаун для search и streams, чтобы сбой одного эндпоинта не блокировал второй
+    private val endpointCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    // Сериализация вызовов yt-dlp, чтобы не плодить конкурирующие процессы на слабых устройствах
+    private val ytDlpMutex = Mutex()
 
     @Volatile
     private var lastErrorText = ""
@@ -126,8 +133,8 @@ class OnlineSearchRepository(
             }
         }
 
-        for (base in healthyPipedInstances()) {
-            val raw = getTextForInstance(base, "$base/streams/$videoId") ?: continue
+        for (base in healthyInstances("streams")) {
+            val raw = getTextForEndpoint(base, "streams", "$base/streams/$videoId") ?: continue
             val direct = parseBestAudioFromPiped(raw)
             if (!direct.isNullOrBlank()) {
                 lastErrorText = ""
@@ -138,43 +145,48 @@ class OnlineSearchRepository(
         resolveViaYtDlp("https://www.youtube.com/watch?v=$videoId", "YT")
     }
 
-    private fun healthyPipedInstances(): List<String> {
+    private fun healthyInstances(kind: String): List<String> {
         val now = System.currentTimeMillis()
-        val healthy = pipedInstances.filter { (instanceCooldownUntil[it] ?: 0L) <= now }
+        val healthy = pipedInstances.filter { (endpointCooldownUntil["$kind|$it"] ?: 0L) <= now }
         return healthy.ifEmpty { pipedInstances }
     }
 
-    private fun markInstanceUnhealthy(base: String, cooldownMs: Long = TimeUnit.MINUTES.toMillis(3)) {
-        instanceCooldownUntil[base] = System.currentTimeMillis() + cooldownMs
+    private fun markEndpointUnhealthy(
+        base: String,
+        kind: String,
+        cooldownMs: Long = TimeUnit.MINUTES.toMillis(2)
+    ) {
+        endpointCooldownUntil["$kind|$base"] = System.currentTimeMillis() + cooldownMs
     }
 
-    private fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? {
-        val formats = listOf(
-            "bestaudio[ext=m4a]/bestaudio/best",
-            "bestaudio*/best"
-        )
-        for (fmt in formats) {
-            val resolved = runCatching {
-                val req = YoutubeDLRequest(targetUrl).apply {
-                    addOption("-f", fmt)
-                    addOption("-g")
-                    addOption("--no-playlist")
+    private suspend fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? =
+        ytDlpMutex.withLock {
+            val formats = listOf(
+                "bestaudio[ext=m4a]/bestaudio/best",
+                "bestaudio*/best"
+            )
+            for (fmt in formats) {
+                val resolved = runCatching {
+                    val req = YoutubeDLRequest(targetUrl).apply {
+                        addOption("-f", fmt)
+                        addOption("-g")
+                        addOption("--no-playlist")
+                    }
+                    val resp = YoutubeDL.getInstance().execute(req)
+                    resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
+                }.getOrElse { e ->
+                    lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
+                    null
                 }
-                val resp = YoutubeDL.getInstance().execute(req)
-                resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
-            }.getOrElse { e ->
-                lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
-                null
+                if (!resolved.isNullOrBlank()) {
+                    lastErrorText = ""
+                    return@withLock resolved
+                }
             }
-            if (!resolved.isNullOrBlank()) {
-                lastErrorText = ""
-                return resolved
-            }
+            null
         }
-        return null
-    }
 
-    private fun searchYouTube(query: String): List<SearchTrackCandidate> {
+    private suspend fun searchYouTube(query: String): List<SearchTrackCandidate> {
         val piped = searchYouTubeViaPiped(query)
         if (piped.isNotEmpty()) return piped
 
@@ -192,9 +204,9 @@ class OnlineSearchRepository(
 
     private fun searchYouTubeViaPiped(query: String): List<SearchTrackCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        for (base in healthyPipedInstances()) {
+        for (base in healthyInstances("search")) {
             val url = "$base/search?q=$encoded&filter=music_songs"
-            val raw = getTextForInstance(base, url) ?: continue
+            val raw = getTextForEndpoint(base, "search", url) ?: continue
             val tracks = parsePipedSearch(raw)
             if (tracks.isNotEmpty()) {
                 lastErrorText = ""
@@ -204,98 +216,108 @@ class OnlineSearchRepository(
         return emptyList()
     }
 
-    private fun searchYouTubeViaYtDlp(query: String): List<SearchTrackCandidate> = runCatching {
-        val req = YoutubeDLRequest("ytsearch10:$query").apply {
-            addOption("--dump-json")
-            addOption("--no-playlist")
-            addOption("--skip-download")
-            addOption("--flat-playlist")
-        }
-        val resp = YoutubeDL.getInstance().execute(req)
-        resp.out.lineSequence()
-            .map { it.trim() }
-            .filter { it.startsWith("{") }
-            .mapNotNull { line ->
-                runCatching {
-                    val obj = JSONObject(line)
-                    val videoId = obj.optString("id").takeIf { it.length == 11 }
-                        ?: extractVideoId(obj.optString("url"))
-                        ?: return@runCatching null
-                    val title = obj.optString("title", "Без названия").trim()
-                    val artist = obj.optString("uploader")
-                        .ifBlank { obj.optString("channel", "YouTube Music") }
-                        .trim()
-                    val durationSec = obj.optLong("duration", 0L)
-                    val thumb = obj.optJSONArray("thumbnails")
-                        ?.optJSONObject(0)
-                        ?.optString("url")
-                        ?.ifBlank { null }
-                        ?: obj.optString("thumbnail").ifBlank { null }
-                    SearchTrackCandidate(
-                        title = title,
-                        artist = artist,
-                        genre = "Без жанра",
-                        durationMs = durationSec * 1000L,
-                        source = "YT",
-                        streamUrl = "yt:$videoId",
-                        pageUrl = "https://www.youtube.com/watch?v=$videoId",
-                        artworkUrl = thumb,
-                        bitrateKbps = 160,
-                        isFullStream = true
-                    )
-                }.getOrNull()
+    private suspend fun searchYouTubeViaYtDlp(query: String): List<SearchTrackCandidate> =
+        ytDlpMutex.withLock {
+            runCatching {
+                val req = YoutubeDLRequest("ytsearch10:$query").apply {
+                    addOption("--dump-json")
+                    addOption("--no-playlist")
+                    addOption("--skip-download")
+                    addOption("--flat-playlist")
+                }
+                val resp = YoutubeDL.getInstance().execute(req)
+                resp.out.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.startsWith("{") }
+                    .mapNotNull { line ->
+                        runCatching {
+                            val obj = JSONObject(line)
+                            val videoId = obj.optString("id").takeIf { it.length == 11 }
+                                ?: extractVideoId(obj.optString("url"))
+                                ?: return@runCatching null
+                            val title = obj.optString("title", "Без названия").trim()
+                            val artist = obj.optString("uploader")
+                                .ifBlank { obj.optString("channel", "YouTube Music") }
+                                .trim()
+                            val durationSec = obj.optLong("duration", 0L)
+                            val thumb = obj.optJSONArray("thumbnails")
+                                ?.optJSONObject(0)
+                                ?.optString("url")
+                                ?.ifBlank { null }
+                                ?: obj.optString("thumbnail").ifBlank { null }
+                            SearchTrackCandidate(
+                                title = title,
+                                artist = artist,
+                                genre = "Без жанра",
+                                durationMs = durationSec * 1000L,
+                                source = "YT",
+                                streamUrl = "yt:$videoId",
+                                pageUrl = "https://www.youtube.com/watch?v=$videoId",
+                                artworkUrl = thumb,
+                                bitrateKbps = 160,
+                                isFullStream = true
+                            )
+                        }.getOrNull()
+                    }
+                    .toList()
+            }.getOrElse { e ->
+                if (lastErrorText.isBlank()) {
+                    lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
+                }
+                emptyList()
             }
-            .toList()
-    }.getOrElse { e ->
-        if (lastErrorText.isBlank()) {
-            lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
         }
-        emptyList()
-    }
 
-    private fun searchSoundCloudViaYtDlp(query: String): List<SearchTrackCandidate> = runCatching {
-        val req = YoutubeDLRequest("scsearch10:$query").apply {
-            addOption("--dump-json")
-            addOption("--no-playlist")
-            addOption("--skip-download")
-        }
-        val resp = YoutubeDL.getInstance().execute(req)
-        resp.out.lineSequence()
-            .map { it.trim() }
-            .filter { it.startsWith("{") }
-            .mapNotNull { line ->
-                runCatching {
-                    val obj = JSONObject(line)
-                    val webpage = obj.optString("webpage_url").ifBlank { obj.optString("url") }
-                    if (!webpage.startsWith("http")) return@runCatching null
-                    val title = obj.optString("title", "Без названия").trim()
-                    val artist = obj.optString("uploader").ifBlank { obj.optString("artist", "SoundCloud") }.trim()
-                    val durationSec = obj.optLong("duration", 0L)
-                    val thumb = obj.optString("thumbnail").ifBlank { null }
-                    SearchTrackCandidate(
-                        title = title,
-                        artist = artist,
-                        genre = "Без жанра",
-                        durationMs = durationSec * 1000L,
-                        source = "SC",
-                        streamUrl = "sc:$webpage",
-                        pageUrl = webpage,
-                        artworkUrl = thumb,
-                        bitrateKbps = 128,
-                        isFullStream = true
-                    )
-                }.getOrNull()
+    private suspend fun searchSoundCloudViaYtDlp(query: String): List<SearchTrackCandidate> =
+        ytDlpMutex.withLock {
+            runCatching {
+                val req = YoutubeDLRequest("scsearch10:$query").apply {
+                    addOption("--dump-json")
+                    addOption("--no-playlist")
+                    addOption("--skip-download")
+                }
+                val resp = YoutubeDL.getInstance().execute(req)
+                resp.out.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.startsWith("{") }
+                    .mapNotNull { line ->
+                        runCatching {
+                            val obj = JSONObject(line)
+                            val webpage = obj.optString("webpage_url").ifBlank { obj.optString("url") }
+                            if (!webpage.startsWith("http")) return@runCatching null
+                            val title = obj.optString("title", "Без названия").trim()
+                            val artist = obj.optString("uploader")
+                                .ifBlank { obj.optString("artist", "SoundCloud") }
+                                .trim()
+                            val durationSec = obj.optLong("duration", 0L)
+                            val thumb = obj.optString("thumbnail").ifBlank { null }
+                            SearchTrackCandidate(
+                                title = title,
+                                artist = artist,
+                                genre = "Без жанра",
+                                durationMs = durationSec * 1000L,
+                                source = "SC",
+                                streamUrl = "sc:$webpage",
+                                pageUrl = webpage,
+                                artworkUrl = thumb,
+                                bitrateKbps = 128,
+                                isFullStream = true
+                            )
+                        }.getOrNull()
+                    }
+                    .toList()
+            }.getOrElse { e ->
+                if (lastErrorText.isBlank()) {
+                    lastErrorText = "SC поиск: ${e.javaClass.simpleName}"
+                }
+                emptyList()
             }
-            .toList()
-    }.getOrElse { e ->
-        if (lastErrorText.isBlank()) {
-            lastErrorText = "SC поиск: ${e.javaClass.simpleName}"
         }
-        emptyList()
-    }
 
     private fun parsePipedSearch(raw: String): List<SearchTrackCandidate> = runCatching {
-        val root = JSONObject(raw)
+        val trimmed = raw.trimStart()
+        if (!trimmed.startsWith("{")) return emptyList()
+        val root = JSONObject(trimmed)
         val items = root.optJSONArray("items") ?: JSONArray()
         buildList {
             for (i in 0 until items.length()) {
@@ -325,7 +347,9 @@ class OnlineSearchRepository(
     }.getOrDefault(emptyList())
 
     private fun parseBestAudioFromPiped(raw: String): String? = runCatching {
-        val root = JSONObject(raw)
+        val trimmed = raw.trimStart()
+        if (!trimmed.startsWith("{")) return null
+        val root = JSONObject(trimmed)
         val streams = root.optJSONArray("audioStreams") ?: return null
         var bestUrl: String? = null
         var bestBitrate = -1
@@ -355,10 +379,14 @@ class OnlineSearchRepository(
 
     private fun searchCustomFeed(feedUrl: String, query: String): List<SearchTrackCandidate> = runCatching {
         val raw = getText(feedUrl)?.trim() ?: return emptyList()
+        if (raw.startsWith("<!DOCTYPE", true) || raw.startsWith("<html", true)) {
+            lastErrorText = "CUSTOM фид вернул HTML"
+            return emptyList()
+        }
         val items = when {
             raw.startsWith("[") -> parseJsonTracks(JSONArray(raw))
             raw.startsWith("{") -> parseJsonTracks(JSONObject(raw).optJSONArray("tracks") ?: JSONArray())
-            else -> parseM3uTracks(raw)
+            else -> parseM3uTracks(raw, feedUrl)
         }
         items.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
     }.getOrDefault(emptyList())
@@ -385,7 +413,8 @@ class OnlineSearchRepository(
         return out
     }
 
-    private fun parseM3uTracks(raw: String): List<SearchTrackCandidate> {
+    private fun parseM3uTracks(raw: String, baseFeedUrl: String): List<SearchTrackCandidate> {
+        val baseUri = runCatching { URI(baseFeedUrl) }.getOrNull()
         val lines = raw.lines().map { it.trim() }
         val out = mutableListOf<SearchTrackCandidate>()
         var pendingDurationMs = 0L
@@ -411,7 +440,13 @@ class OnlineSearchRepository(
             }
             if (line.startsWith("#")) return@forEachIndexed
 
-            val fileName = line.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
+            val resolvedUrl = if (line.startsWith("http://", true) || line.startsWith("https://", true)) {
+                line
+            } else {
+                runCatching { baseUri?.resolve(line)?.toString() }.getOrNull() ?: line
+            }
+
+            val fileName = resolvedUrl.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
             val cleanName = runCatching { URLDecoder.decode(fileName, "UTF-8") }.getOrDefault(fileName)
                 .replace('_', ' ').trim()
             out += SearchTrackCandidate(
@@ -420,7 +455,7 @@ class OnlineSearchRepository(
                 genre = "Без жанра",
                 durationMs = pendingDurationMs,
                 source = "CUSTOM",
-                streamUrl = line,
+                streamUrl = resolvedUrl,
                 artworkUrl = null,
                 bitrateKbps = 256,
                 isFullStream = true
@@ -448,15 +483,15 @@ class OnlineSearchRepository(
         scoreBonus = score + (if (liked) 3 else 0)
     )
 
-    private fun getTextForInstance(base: String, url: String): String? {
+    private fun getTextForEndpoint(base: String, kind: String, url: String): String? {
         val body = getText(url)
         if (body == null) {
             val cooldown = if (lastErrorText.contains("HTTP 500")) {
                 TimeUnit.SECONDS.toMillis(90)
             } else {
-                TimeUnit.MINUTES.toMillis(3)
+                TimeUnit.MINUTES.toMillis(2)
             }
-            markInstanceUnhealthy(base, cooldown)
+            markEndpointUnhealthy(base, kind, cooldown)
         }
         return body
     }
@@ -499,11 +534,15 @@ class OnlineSearchRepository(
     }
 
     private fun normalizeKey(artist: String, title: String): String {
+        val lowerTitle = title.lowercase()
+        val versionTag = listOf("remix", "live", "acoustic", "cover", "slowed", "sped up", "instrumental")
+            .firstOrNull { lowerTitle.contains(it) } ?: ""
+
         fun clean(v: String) = v.lowercase()
             .replace(Regex("\\(.*?\\)|\\[.*?\\]"), " ")
-            .replace(Regex("\\b(feat\\.?|ft\\.?|official|audio|video|remix|live|cover)\\b"), " ")
+            .replace(Regex("\\b(feat\\.?|ft\\.?|official|audio|video)\\b"), " ")
             .replace(Regex("[^a-zа-яё0-9]+"), " ")
             .trim()
-        return "${clean(artist)}|${clean(title)}"
+        return "${clean(artist)}|${clean(title)}|$versionTag"
     }
 }
