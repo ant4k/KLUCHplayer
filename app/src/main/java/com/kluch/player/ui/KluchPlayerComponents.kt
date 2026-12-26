@@ -175,23 +175,22 @@ fun KluchTrackSlider(
             else -> effectivePositionMs
         }
 
-        Row(
+                Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = formatTrackTime(shownPosition),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
             )
             Text(
                 text = formatTrackTime(durationMs),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.typography.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
             )
         }
-    }
-}
+
 
 private fun formatTrackTime(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0L)) / 1000L
