@@ -188,9 +188,10 @@ fun KluchTrackSlider(
                 text = formatTrackTime(durationMs),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
-            )
+             )
         }
-
+    }
+}
 
 private fun formatTrackTime(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0L)) / 1000L
