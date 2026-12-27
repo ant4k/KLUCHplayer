@@ -8,6 +8,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -20,8 +21,9 @@ import java.util.concurrent.TimeUnit
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(14, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -33,10 +35,7 @@ class OnlineSearchRepository(
         "https://pipedapi.tokhmi.xyz"
     )
 
-    // Раздельный кулдаун для search и streams, чтобы сбой одного эндпоинта не блокировал второй
     private val endpointCooldownUntil = ConcurrentHashMap<String, Long>()
-
-    // Сериализация вызовов yt-dlp, чтобы не плодить конкурирующие процессы на слабых устройствах
     private val ytDlpMutex = Mutex()
 
     @Volatile
@@ -65,13 +64,19 @@ class OnlineSearchRepository(
         }
 
         val customDeferred = async(Dispatchers.IO) {
-            if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q) else emptyList()
+            withTimeoutOrNull(8_000L) {
+                if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q) else emptyList()
+            } ?: emptyList()
         }
         val ytDeferred = async(Dispatchers.IO) {
-            searchYouTube(q)
+            withTimeoutOrNull(14_000L) {
+                searchYouTube(q)
+            } ?: emptyList()
         }
         val scDeferred = async(Dispatchers.IO) {
-            if (soundcloudEnabled) searchSoundCloudViaYtDlp(q) else emptyList()
+            withTimeoutOrNull(12_000L) {
+                if (soundcloudEnabled) searchSoundCloudViaYtDlp(q) else emptyList()
+            } ?: emptyList()
         }
 
         val custom = customDeferred.await()
@@ -95,8 +100,8 @@ class OnlineSearchRepository(
             if (localMatches.isNotEmpty()) add("LOCAL")
         }
 
-        val errorMsg = if (dedup.isEmpty() || (yt.isEmpty() && sc.isEmpty() && custom.isEmpty())) {
-            lastErrorText
+        val errorMsg = if (dedup.isEmpty()) {
+            lastErrorText.ifBlank { "Ничего не найдено" }
         } else {
             ""
         }
@@ -160,30 +165,32 @@ class OnlineSearchRepository(
     }
 
     private suspend fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? =
-        ytDlpMutex.withLock {
-            val formats = listOf(
-                "bestaudio[ext=m4a]/bestaudio/best",
-                "bestaudio*/best"
-            )
-            for (fmt in formats) {
-                val resolved = runCatching {
-                    val req = YoutubeDLRequest(targetUrl).apply {
-                        addOption("-f", fmt)
-                        addOption("-g")
-                        addOption("--no-playlist")
+        withTimeoutOrNull(14_000L) {
+            ytDlpMutex.withLock {
+                val formats = listOf(
+                    "bestaudio[ext=m4a]/bestaudio/best",
+                    "bestaudio*/best"
+                )
+                for (fmt in formats) {
+                    val resolved = runCatching {
+                        val req = YoutubeDLRequest(targetUrl).apply {
+                            addOption("-f", fmt)
+                            addOption("-g")
+                            addOption("--no-playlist")
+                        }
+                        val resp = YoutubeDL.getInstance().execute(req)
+                        resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
+                    }.getOrElse { e ->
+                        lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
+                        null
                     }
-                    val resp = YoutubeDL.getInstance().execute(req)
-                    resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
-                }.getOrElse { e ->
-                    lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
-                    null
+                    if (!resolved.isNullOrBlank()) {
+                        lastErrorText = ""
+                        return@withLock resolved
+                    }
                 }
-                if (!resolved.isNullOrBlank()) {
-                    lastErrorText = ""
-                    return@withLock resolved
-                }
+                null
             }
-            null
         }
 
     private suspend fun searchYouTube(query: String): List<SearchTrackCandidate> {
@@ -217,102 +224,106 @@ class OnlineSearchRepository(
     }
 
     private suspend fun searchYouTubeViaYtDlp(query: String): List<SearchTrackCandidate> =
-        ytDlpMutex.withLock {
-            runCatching {
-                val req = YoutubeDLRequest("ytsearch10:$query").apply {
-                    addOption("--dump-json")
-                    addOption("--no-playlist")
-                    addOption("--skip-download")
-                    addOption("--flat-playlist")
-                }
-                val resp = YoutubeDL.getInstance().execute(req)
-                resp.out.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.startsWith("{") }
-                    .mapNotNull { line ->
-                        runCatching {
-                            val obj = JSONObject(line)
-                            val videoId = obj.optString("id").takeIf { it.length == 11 }
-                                ?: extractVideoId(obj.optString("url"))
-                                ?: return@runCatching null
-                            val title = obj.optString("title", "Без названия").trim()
-                            val artist = obj.optString("uploader")
-                                .ifBlank { obj.optString("channel", "YouTube Music") }
-                                .trim()
-                            val durationSec = obj.optLong("duration", 0L)
-                            val thumb = obj.optJSONArray("thumbnails")
-                                ?.optJSONObject(0)
-                                ?.optString("url")
-                                ?.ifBlank { null }
-                                ?: obj.optString("thumbnail").ifBlank { null }
-                            SearchTrackCandidate(
-                                title = title,
-                                artist = artist,
-                                genre = "Без жанра",
-                                durationMs = durationSec * 1000L,
-                                source = "YT",
-                                streamUrl = "yt:$videoId",
-                                pageUrl = "https://www.youtube.com/watch?v=$videoId",
-                                artworkUrl = thumb,
-                                bitrateKbps = 160,
-                                isFullStream = true
-                            )
-                        }.getOrNull()
+        withTimeoutOrNull(12_000L) {
+            ytDlpMutex.withLock {
+                runCatching {
+                    val req = YoutubeDLRequest("ytsearch8:$query").apply {
+                        addOption("--dump-json")
+                        addOption("--no-playlist")
+                        addOption("--skip-download")
+                        addOption("--flat-playlist")
                     }
-                    .toList()
-            }.getOrElse { e ->
-                if (lastErrorText.isBlank()) {
-                    lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
+                    val resp = YoutubeDL.getInstance().execute(req)
+                    resp.out.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.startsWith("{") }
+                        .mapNotNull { line ->
+                            runCatching {
+                                val obj = JSONObject(line)
+                                val videoId = obj.optString("id").takeIf { it.length == 11 }
+                                    ?: extractVideoId(obj.optString("url"))
+                                    ?: return@runCatching null
+                                val title = obj.optString("title", "Без названия").trim()
+                                val artist = obj.optString("uploader")
+                                    .ifBlank { obj.optString("channel", "YouTube Music") }
+                                    .trim()
+                                val durationSec = obj.optLong("duration", 0L)
+                                val thumb = obj.optJSONArray("thumbnails")
+                                    ?.optJSONObject(0)
+                                    ?.optString("url")
+                                    ?.ifBlank { null }
+                                    ?: obj.optString("thumbnail").ifBlank { null }
+                                SearchTrackCandidate(
+                                    title = title,
+                                    artist = artist,
+                                    genre = "Без жанра",
+                                    durationMs = durationSec * 1000L,
+                                    source = "YT",
+                                    streamUrl = "yt:$videoId",
+                                    pageUrl = "https://www.youtube.com/watch?v=$videoId",
+                                    artworkUrl = thumb,
+                                    bitrateKbps = 160,
+                                    isFullStream = true
+                                )
+                            }.getOrNull()
+                        }
+                        .toList()
+                }.getOrElse { e ->
+                    if (lastErrorText.isBlank()) {
+                        lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
+                    }
+                    emptyList()
                 }
-                emptyList()
             }
-        }
+        } ?: emptyList()
 
     private suspend fun searchSoundCloudViaYtDlp(query: String): List<SearchTrackCandidate> =
-        ytDlpMutex.withLock {
-            runCatching {
-                val req = YoutubeDLRequest("scsearch10:$query").apply {
-                    addOption("--dump-json")
-                    addOption("--no-playlist")
-                    addOption("--skip-download")
-                }
-                val resp = YoutubeDL.getInstance().execute(req)
-                resp.out.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.startsWith("{") }
-                    .mapNotNull { line ->
-                        runCatching {
-                            val obj = JSONObject(line)
-                            val webpage = obj.optString("webpage_url").ifBlank { obj.optString("url") }
-                            if (!webpage.startsWith("http")) return@runCatching null
-                            val title = obj.optString("title", "Без названия").trim()
-                            val artist = obj.optString("uploader")
-                                .ifBlank { obj.optString("artist", "SoundCloud") }
-                                .trim()
-                            val durationSec = obj.optLong("duration", 0L)
-                            val thumb = obj.optString("thumbnail").ifBlank { null }
-                            SearchTrackCandidate(
-                                title = title,
-                                artist = artist,
-                                genre = "Без жанра",
-                                durationMs = durationSec * 1000L,
-                                source = "SC",
-                                streamUrl = "sc:$webpage",
-                                pageUrl = webpage,
-                                artworkUrl = thumb,
-                                bitrateKbps = 128,
-                                isFullStream = true
-                            )
-                        }.getOrNull()
+        withTimeoutOrNull(10_000L) {
+            ytDlpMutex.withLock {
+                runCatching {
+                    val req = YoutubeDLRequest("scsearch8:$query").apply {
+                        addOption("--dump-json")
+                        addOption("--no-playlist")
+                        addOption("--skip-download")
                     }
-                    .toList()
-            }.getOrElse { e ->
-                if (lastErrorText.isBlank()) {
-                    lastErrorText = "SC поиск: ${e.javaClass.simpleName}"
+                    val resp = YoutubeDL.getInstance().execute(req)
+                    resp.out.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.startsWith("{") }
+                        .mapNotNull { line ->
+                            runCatching {
+                                val obj = JSONObject(line)
+                                val webpage = obj.optString("webpage_url").ifBlank { obj.optString("url") }
+                                if (!webpage.startsWith("http")) return@runCatching null
+                                val title = obj.optString("title", "Без названия").trim()
+                                val artist = obj.optString("uploader")
+                                    .ifBlank { obj.optString("artist", "SoundCloud") }
+                                    .trim()
+                                val durationSec = obj.optLong("duration", 0L)
+                                val thumb = obj.optString("thumbnail").ifBlank { null }
+                                SearchTrackCandidate(
+                                    title = title,
+                                    artist = artist,
+                                    genre = "Без жанра",
+                                    durationMs = durationSec * 1000L,
+                                    source = "SC",
+                                    streamUrl = "sc:$webpage",
+                                    pageUrl = webpage,
+                                    artworkUrl = thumb,
+                                    bitrateKbps = 128,
+                                    isFullStream = true
+                                )
+                            }.getOrNull()
+                        }
+                        .toList()
+                }.getOrElse { e ->
+                    if (lastErrorText.isBlank()) {
+                        lastErrorText = "SC поиск: ${e.javaClass.simpleName}"
+                    }
+                    emptyList()
                 }
-                emptyList()
             }
-        }
+        } ?: emptyList()
 
     private fun parsePipedSearch(raw: String): List<SearchTrackCandidate> = runCatching {
         val trimmed = raw.trimStart()
