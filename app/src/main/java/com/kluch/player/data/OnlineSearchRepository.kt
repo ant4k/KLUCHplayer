@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(14, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -37,7 +37,14 @@ class OnlineSearchRepository(
     )
 
     private val endpointCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val streamCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val ytDlpMutex = Mutex()
+    private val streamCacheTtlMs = TimeUnit.MINUTES.toMillis(15)
+
+    private data class YtDlpAttempt(
+        val format: String,
+        val playerClient: String?
+    )
 
     suspend fun searchAllWithStatus(
         query: String,
@@ -69,12 +76,12 @@ class OnlineSearchRepository(
             } ?: emptyList()
         }
         val ytDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(15_000L) {
+            withTimeoutOrNull(16_000L) {
                 searchYouTube(q, errors)
             } ?: emptyList()
         }
         val scDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(12_000L) {
+            withTimeoutOrNull(13_000L) {
                 if (soundcloudEnabled) searchSoundCloudViaYtDlp(q, errors) else emptyList()
             } ?: emptyList()
         }
@@ -122,13 +129,26 @@ class OnlineSearchRepository(
         val rawMarker = streamUrlOrMarker.orEmpty().trim()
         val rawPage = pageUrl.orEmpty().trim()
 
+        val cacheKey = rawPage.ifBlank { rawMarker }
+        if (cacheKey.isNotBlank()) {
+            streamCache[cacheKey]?.let { (url, ts) ->
+                if (System.currentTimeMillis() - ts < streamCacheTtlMs) return@withContext url
+                streamCache.remove(cacheKey)
+            }
+        }
+
         val scTarget = when {
             rawMarker.startsWith("sc:") -> rawMarker.removePrefix("sc:").trim()
             rawPage.contains("soundcloud.com", ignoreCase = true) -> rawPage
             else -> null
         }
         if (!scTarget.isNullOrBlank()) {
-            return@withContext resolveViaYtDlp(scTarget, "SC")
+            val resolved = resolveViaYtDlp(scTarget, isSoundCloud = true)
+            if (!resolved.isNullOrBlank()) {
+                streamCache[cacheKey] = resolved to System.currentTimeMillis()
+                return@withContext resolved
+            }
+            return@withContext null
         }
 
         val videoId = extractVideoId(rawMarker) ?: extractVideoId(rawPage)
@@ -138,13 +158,20 @@ class OnlineSearchRepository(
             }
         }
 
-        val ytDirect = resolveViaYtDlp("https://www.youtube.com/watch?v=$videoId", "YT")
-        if (!ytDirect.isNullOrBlank()) return@withContext ytDirect
+        val watchUrl = "https://www.youtube.com/watch?v=$videoId"
+        val ytDirect = resolveViaYtDlp(watchUrl, isSoundCloud = false)
+        if (!ytDirect.isNullOrBlank()) {
+            streamCache[cacheKey] = ytDirect to System.currentTimeMillis()
+            return@withContext ytDirect
+        }
 
         for (base in healthyInstances("streams")) {
             val raw = getTextForEndpoint(base, "streams", "$base/streams/$videoId") ?: continue
             val direct = parseBestAudioFromPiped(raw)
-            if (!direct.isNullOrBlank()) return@withContext direct
+            if (!direct.isNullOrBlank()) {
+                streamCache[cacheKey] = direct to System.currentTimeMillis()
+                return@withContext direct
+            }
         }
         null
     }
@@ -163,28 +190,88 @@ class OnlineSearchRepository(
         endpointCooldownUntil["$kind|$base"] = System.currentTimeMillis() + cooldownMs
     }
 
-    private suspend fun resolveViaYtDlp(targetUrl: String, sourceTag: String): String? =
-        withTimeoutOrNull(14_000L) {
+    private suspend fun resolveViaYtDlp(targetUrl: String, isSoundCloud: Boolean): String? =
+        withTimeoutOrNull(22_000L) {
             ytDlpMutex.withLock {
-                val formats = listOf(
-                    "bestaudio[ext=m4a]/bestaudio/best",
-                    "bestaudio*/best"
-                )
-                for (fmt in formats) {
-                    val resolved = runCatching {
+                val attempts = if (isSoundCloud) {
+                    listOf(
+                        YtDlpAttempt("bestaudio/best", null),
+                        YtDlpAttempt("best", null)
+                    )
+                } else {
+                    listOf(
+                        YtDlpAttempt("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best", "android"),
+                        YtDlpAttempt("bestaudio*/best", "tv_embedded"),
+                        YtDlpAttempt("bestaudio/best", "web_safari"),
+                        YtDlpAttempt("best[height<=480]/best", null)
+                    )
+                }
+
+                for (attempt in attempts) {
+                    val direct = runCatching {
                         val req = YoutubeDLRequest(targetUrl).apply {
-                            addOption("-f", fmt)
+                            addOption("-f", attempt.format)
                             addOption("-g")
                             addOption("--no-playlist")
+                            addOption("--no-warnings")
+                            if (attempt.playerClient != null) {
+                                addOption("--extractor-args", "youtube:player_client=${attempt.playerClient}")
+                            }
                         }
                         val resp = YoutubeDL.getInstance().execute(req)
-                        resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
+                        resp.out.lineSequence()
+                            .map { it.trim() }
+                            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
                     }.getOrNull()
-                    if (!resolved.isNullOrBlank()) return@withLock resolved
+                    if (!direct.isNullOrBlank()) return@withLock direct
+
+                    val fromJson = runCatching {
+                        val req = YoutubeDLRequest(targetUrl).apply {
+                            addOption("-f", attempt.format)
+                            addOption("--dump-single-json")
+                            addOption("--no-playlist")
+                            addOption("--no-warnings")
+                            if (attempt.playerClient != null) {
+                                addOption("--extractor-args", "youtube:player_client=${attempt.playerClient}")
+                            }
+                        }
+                        val resp = YoutubeDL.getInstance().execute(req)
+                        extractBestUrlFromYtDlpJson(resp.out)
+                    }.getOrNull()
+                    if (!fromJson.isNullOrBlank()) return@withLock fromJson
                 }
                 null
             }
         }
+
+    private fun extractBestUrlFromYtDlpJson(rawOut: String): String? = runCatching {
+        val jsonLine = rawOut.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("{") }
+            ?: return null
+        val obj = JSONObject(jsonLine)
+        val directUrl = obj.optString("url")
+        if (directUrl.startsWith("http")) return directUrl
+
+        val formats = obj.optJSONArray("formats") ?: return null
+        var bestUrl: String? = null
+        var bestScore = -1
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val url = f.optString("url")
+            if (!url.startsWith("http")) continue
+            val vcodec = f.optString("vcodec")
+            val acodec = f.optString("acodec")
+            val ext = f.optString("ext")
+            val abr = f.optInt("abr", f.optInt("tbr", 0))
+            var score = abr
+            if (vcodec == "none" && acodec != "none") score += 500
+            if (ext == "m4a" || ext == "mp4") score += 120
+            if (score > bestScore) {
+                bestScore = score
+                bestUrl = url
+            }
+        }
+        bestUrl
+    }.getOrNull()
 
     private suspend fun searchYouTube(
         query: String,
@@ -217,14 +304,15 @@ class OnlineSearchRepository(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> =
-        withTimeoutOrNull(13_000L) {
+        withTimeoutOrNull(14_000L) {
             ytDlpMutex.withLock {
                 runCatching {
-                    val req = YoutubeDLRequest("ytsearch10:$query").apply {
+                    val req = YoutubeDLRequest("ytsearch12:$query").apply {
                         addOption("--dump-json")
                         addOption("--no-playlist")
                         addOption("--skip-download")
                         addOption("--flat-playlist")
+                        addOption("--no-warnings")
                     }
                     val resp = YoutubeDL.getInstance().execute(req)
                     resp.out.lineSequence()
@@ -272,13 +360,14 @@ class OnlineSearchRepository(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> =
-        withTimeoutOrNull(11_000L) {
+        withTimeoutOrNull(12_000L) {
             ytDlpMutex.withLock {
                 runCatching {
                     val req = YoutubeDLRequest("scsearch8:$query").apply {
                         addOption("--dump-json")
                         addOption("--no-playlist")
                         addOption("--skip-download")
+                        addOption("--no-warnings")
                     }
                     val resp = YoutubeDL.getInstance().execute(req)
                     resp.out.lineSequence()
