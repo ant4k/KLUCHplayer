@@ -27,6 +27,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -230,7 +231,14 @@ private fun KluchRoot(vm: KluchViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(palette.bgBottom.copy(alpha = 0.98f))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(palette.bgTop, palette.bgBottom)
+                            )
+                        )
+                        .pointerInput(Unit) {
+                            detectTapGestures { /* блокируем прокликивание на нижний экран */ }
+                        }
                 ) {
                     WaveScreen(
                         vm = vm,
@@ -250,7 +258,7 @@ private fun KluchRoot(vm: KluchViewModel) {
                     .padding(top = 12.dp, start = 18.dp, end = 18.dp)
             ) {
                 Surface(
-                    color = palette.card.copy(alpha = 0.94f),
+                    color = palette.card.copy(alpha = 0.96f),
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
                     shadowElevation = 12.dp
@@ -307,9 +315,9 @@ private fun GlassCard(
 ) {
     val shape = RoundedCornerShape(radius.dp)
     Surface(
-        color = palette.card.copy(alpha = 0.78f),
+        color = palette.card.copy(alpha = 0.88f),
         shape = shape,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
         modifier = modifier.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
     ) {
         content()
@@ -351,7 +359,7 @@ private fun MiniPlayerDock(
     val (badgeLabel, badgeTint) = sourceBadgeMeta(t.source, palette.accent)
 
     Surface(
-        color = palette.card.copy(alpha = 0.94f),
+        color = palette.card.copy(alpha = 0.96f),
         shape = RoundedCornerShape(22.dp),
         border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.28f)),
         shadowElevation = 16.dp,
@@ -403,7 +411,7 @@ private fun MiniPlayerDock(
                     }
                     Text(
                         "${t.artist} · ${formatDuration(pos)} / ${formatDuration(if (dur > 0) dur else t.durationMs)}",
-                        color = palette.muted,
+                        color = palette.text.copy(alpha = 0.78f),
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -425,7 +433,7 @@ private fun MiniPlayerDock(
             LinearProgressIndicator(
                 progress = { progress },
                 color = palette.accent,
-                trackColor = Color.White.copy(alpha = 0.08f),
+                trackColor = Color.White.copy(alpha = 0.10f),
                 strokeCap = StrokeCap.Round,
                 modifier = Modifier.fillMaxWidth().height(3.dp)
             )
@@ -490,7 +498,7 @@ private fun HomeScreen(
                     Text("KLUCH", color = palette.accent, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.5.sp)
                     Text(
                         if (isOnline) "YouTube · SoundCloud · M3U" else "Нет сети · офлайн-режим",
-                        color = if (isOnline) palette.muted else Color(0xFFFFB3B2),
+                        color = if (isOnline) palette.text.copy(alpha = 0.78f) else Color(0xFFFFB3B2),
                         fontSize = 10.sp
                     )
                 }
@@ -558,7 +566,7 @@ private fun HomeScreen(
         Spacer(Modifier.height(14.dp))
         Text(
             text = waveReason,
-            color = palette.muted,
+            color = palette.text.copy(alpha = 0.82f),
             fontSize = 12.sp,
             textAlign = TextAlign.Center,
             maxLines = 1,
@@ -577,7 +585,7 @@ private fun HomeScreen(
                     onClick = { vm.toggleGenre(g) },
                     label = { Text(g, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal) },
                     colors = FilterChipDefaults.filterChipColors(
-                        containerColor = palette.card.copy(alpha = 0.72f),
+                        containerColor = palette.card.copy(alpha = 0.82f),
                         labelColor = palette.text,
                         selectedContainerColor = palette.accent,
                         selectedLabelColor = Color(0xFF141109)
@@ -585,7 +593,7 @@ private fun HomeScreen(
                     border = FilterChipDefaults.filterChipBorder(
                         enabled = true,
                         selected = active,
-                        borderColor = Color.White.copy(alpha = 0.12f),
+                        borderColor = Color.White.copy(alpha = 0.14f),
                         selectedBorderColor = palette.accent
                     )
                 )
@@ -634,7 +642,7 @@ private fun HomeScreen(
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = palette.accent)
                     Column {
                         Text("Офлайн", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text("$offlineCount треков", color = palette.muted, fontSize = 11.sp)
+                        Text("$offlineCount треков", color = palette.text.copy(alpha = 0.72f), fontSize = 11.sp)
                     }
                 }
             }
@@ -647,7 +655,7 @@ private fun HomeScreen(
                     Icon(Icons.Rounded.Settings, contentDescription = null, tint = palette.accent)
                     Column {
                         Text("Настройки", color = palette.text, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text("Темы и источники", color = palette.muted, fontSize = 11.sp)
+                        Text("Темы и источники", color = palette.text.copy(alpha = 0.72f), fontSize = 11.sp)
                     }
                 }
             }
@@ -691,10 +699,10 @@ private fun WaveScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("Назад", color = palette.muted, fontWeight = FontWeight.SemiBold) }
+            TextButton(onClick = onBack) { Text("Назад", color = palette.text.copy(alpha = 0.85f), fontWeight = FontWeight.SemiBold) }
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
                 Text("МОЯ ВОЛНА", color = palette.accent, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, letterSpacing = 1.2.sp)
-                Text(reason, color = palette.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(reason, color = palette.text.copy(alpha = 0.78f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Row {
                 IconButton(onClick = { vm.saveCurrentWavePreset() }) {
@@ -732,7 +740,7 @@ private fun WaveScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${index + 1}. ${item.title}", color = palette.text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(item.artist, color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.artist, color = palette.text.copy(alpha = 0.75f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Spacer(Modifier.width(8.dp))
                             SourcePill(badge, tint)
@@ -759,7 +767,7 @@ private fun WaveScreen(
                         Brush.linearGradient(
                             listOf(
                                 palette.accent.copy(alpha = 0.28f),
-                                palette.card.copy(alpha = 0.92f),
+                                palette.card.copy(alpha = 0.96f),
                                 palette.bgBottom
                             )
                         )
@@ -785,7 +793,7 @@ private fun WaveScreen(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SourcePill(badge, tint)
                 if (t.score > 0) {
-                    Text("Рейтинг +${t.score}", color = palette.muted, fontSize = 11.sp)
+                    Text("Рейтинг +${t.score}", color = palette.text.copy(alpha = 0.78f), fontSize = 11.sp)
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -800,7 +808,7 @@ private fun WaveScreen(
         )
         Text(
             track?.artist ?: "KLUCH",
-            color = palette.muted,
+            color = palette.text.copy(alpha = 0.80f),
             fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -811,7 +819,7 @@ private fun WaveScreen(
         KluchTrackSlider(
             positionMs = pos,
             durationMs = total,
-            onSeekTo = { vm.seekTo(it) }
+            onSeekTo = vm::seekTo
         )
 
         Spacer(Modifier.height(6.dp))
@@ -862,9 +870,9 @@ private fun WaveScreen(
                     Text(if (track?.isDownloaded == true) "Скачано" else "Скачать", color = palette.text, fontSize = 13.sp)
                 }
                 TextButton(onClick = { vm.hideCurrentForever() }) {
-                    Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = palette.muted, modifier = Modifier.size(17.dp))
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = palette.text.copy(alpha = 0.8f), modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Скрыть", color = palette.muted, fontSize = 13.sp)
+                    Text("Скрыть", color = palette.text.copy(alpha = 0.85f), fontSize = 13.sp)
                 }
                 IconButton(onClick = { vm.toggleLike() }) {
                     Icon(
@@ -882,13 +890,14 @@ private fun WaveScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.clickable { nav.showSleepSheet = !nav.showSleepSheet }
         ) {
-            Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
+            Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
             Text(
                 if (timerMode == SleepTimerMode.OFF) "Таймер сна"
                 else if (timerMode == SleepTimerMode.END_OF_TRACK) "Сон: в конце трека"
                 else "Сон: ${formatDuration(timerLeft)}",
-                color = palette.muted,
-                fontSize = 12.sp
+                color = palette.text.copy(alpha = 0.88f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -899,6 +908,8 @@ private fun WaveScreen(
                     onClick = { vm.setSleepTimer(mode) },
                     label = { Text(mode.label, fontSize = 11.sp) },
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.card.copy(alpha = 0.86f),
+                        labelColor = palette.text,
                         selectedContainerColor = palette.accent,
                         selectedLabelColor = Color(0xFF141109)
                     )
@@ -917,6 +928,8 @@ private fun WaveScreen(
                     },
                     label = { Text(g) },
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.card.copy(alpha = 0.86f),
+                        labelColor = palette.text,
                         selectedContainerColor = palette.accent,
                         selectedLabelColor = Color(0xFF141109)
                     )
@@ -936,7 +949,7 @@ private fun OfflineScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () 
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp).padding(bottom = 86.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            TextButton(onClick = onBack) { Text("Назад", color = palette.text.copy(alpha = 0.82f)) }
             Text("Офлайн-библиотека", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
             TextButton(onClick = { folderLauncher.launch(null) }) { Text("Папка", color = palette.accent, fontWeight = FontWeight.Bold) }
         }
@@ -944,10 +957,10 @@ private fun OfflineScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () 
         if (offlineList.isEmpty()) {
             GlassCard(palette = palette, radius = 20, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = palette.muted, modifier = Modifier.size(36.dp))
+                    Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = palette.text.copy(alpha = 0.7f), modifier = Modifier.size(36.dp))
                     Spacer(Modifier.height(8.dp))
                     Text("Пока пусто", color = palette.text, fontWeight = FontWeight.Bold)
-                    Text("Нажми «Папка», чтобы добавить локальные треки, или скачай их из поиска.", color = palette.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                    Text("Нажми «Папка», чтобы добавить локальные треки, или скачай их из поиска.", color = palette.text.copy(alpha = 0.75f), fontSize = 12.sp, textAlign = TextAlign.Center)
                 }
             }
         } else {
@@ -958,7 +971,7 @@ private fun OfflineScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () 
                         Row(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(t.title, color = palette.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${t.artist} · ${formatDuration(t.durationMs)}", color = palette.muted, fontSize = 12.sp, maxLines = 1)
+                                Text("${t.artist} · ${formatDuration(t.durationMs)}", color = palette.text.copy(alpha = 0.75f), fontSize = 12.sp, maxLines = 1)
                             }
                             SourcePill(badge, tint)
                         }
@@ -986,7 +999,7 @@ private fun SearchScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -
 
     Column(modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 20.dp, vertical = 12.dp).padding(bottom = 86.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            TextButton(onClick = onBack) { Text("Назад", color = palette.text.copy(alpha = 0.82f)) }
             Text("Поиск", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
         }
         OutlinedTextField(
@@ -1021,6 +1034,8 @@ private fun SearchScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -
                     onClick = { tab = item },
                     label = { Text(item) },
                     colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.card.copy(alpha = 0.86f),
+                        labelColor = palette.text,
                         selectedContainerColor = palette.accent,
                         selectedLabelColor = Color(0xFF141109)
                     )
@@ -1037,7 +1052,7 @@ private fun SearchScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -
                     GlassCard(palette = palette, radius = 16, modifier = Modifier.fillMaxWidth(), onClick = { vm.playOfflineTrack(t, offlineMatches) }) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Text(t.title, color = palette.text, fontWeight = FontWeight.Bold)
-                            Text(t.artist, color = palette.muted, fontSize = 12.sp)
+                            Text(t.artist, color = palette.text.copy(alpha = 0.75f), fontSize = 12.sp)
                         }
                     }
                 }
@@ -1057,7 +1072,7 @@ private fun SearchScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -
                                 Spacer(Modifier.height(3.dp))
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     SourcePill(badge, tint)
-                                    Text("${item.artist} · ${formatDuration(item.durationMs)}", color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${item.artist} · ${formatDuration(item.durationMs)}", color = palette.text.copy(alpha = 0.75f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             IconButton(onClick = { vm.enqueueNextCandidate(item) }) {
@@ -1098,7 +1113,7 @@ private fun SettingsScreen(vm: KluchViewModel, palette: KluchPalette, onBack: ()
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("Назад", color = palette.muted) }
+            TextButton(onClick = onBack) { Text("Назад", color = palette.text.copy(alpha = 0.82f)) }
             Text("Настройки", color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
         }
 
@@ -1112,6 +1127,8 @@ private fun SettingsScreen(vm: KluchViewModel, palette: KluchPalette, onBack: ()
                             onClick = { vm.selectTheme(item) },
                             label = { Text(item.title) },
                             colors = FilterChipDefaults.filterChipColors(
+                                containerColor = palette.card.copy(alpha = 0.86f),
+                                labelColor = palette.text,
                                 selectedContainerColor = palette.accent,
                                 selectedLabelColor = Color(0xFF141109)
                             )
