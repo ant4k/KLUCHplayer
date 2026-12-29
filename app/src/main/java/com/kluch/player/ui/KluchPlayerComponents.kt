@@ -18,16 +18,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 
@@ -94,35 +96,56 @@ fun KluchTrackSlider(
     positionMs: Long,
     durationMs: Long,
     onSeekTo: (Long) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    timeColor: Color = Color.White
 ) {
     val safeDuration = durationMs.coerceAtLeast(1L)
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(0f) }
+    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
 
-    val targetFraction = (positionMs.coerceIn(0L, safeDuration).toFloat() / safeDuration.toFloat())
+    LaunchedEffect(positionMs) {
+        val pending = pendingSeekMs
+        if (pending != null && kotlin.math.abs(positionMs - pending) < 2_500L) {
+            pendingSeekMs = null
+        }
+    }
+
+    val effectivePos = if (isDragging) {
+        (dragFraction * safeDuration).toLong()
+    } else {
+        pendingSeekMs ?: positionMs
+    }
+
+    val targetFraction = (effectivePos.coerceIn(0L, safeDuration).toFloat() / safeDuration.toFloat())
         .coerceIn(0f, 1f)
 
     val animatedFraction by animateFloatAsState(
         targetValue = if (isDragging) dragFraction else targetFraction,
-        animationSpec = if (isDragging) snap() else tween(durationMillis = 300, easing = LinearEasing),
+        animationSpec = if (isDragging || pendingSeekMs != null) {
+            snap()
+        } else {
+            tween(durationMillis = 240, easing = LinearEasing)
+        },
         label = "kluch_dot"
     )
 
     val fraction = if (isDragging) dragFraction else animatedFraction
     val activeColor = MaterialTheme.colorScheme.primary
-    val trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+    val trackColor = Color.White.copy(alpha = 0.28f)
 
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp)
+                .height(34.dp)
                 .pointerInput(safeDuration) {
                     detectTapGestures { offset ->
                         val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val targetMs = (f * safeDuration).toLong()
                         dragFraction = f
-                        onSeekTo((f * safeDuration).toLong())
+                        pendingSeekMs = targetMs
+                        onSeekTo(targetMs)
                     }
                 }
                 .pointerInput(safeDuration) {
@@ -132,7 +155,9 @@ fun KluchTrackSlider(
                             dragFraction = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         },
                         onDragEnd = {
-                            onSeekTo((dragFraction * safeDuration).toLong())
+                            val targetMs = (dragFraction * safeDuration).toLong()
+                            pendingSeekMs = targetMs
+                            onSeekTo(targetMs)
                             isDragging = false
                         },
                         onDragCancel = { isDragging = false },
@@ -146,9 +171,9 @@ fun KluchTrackSlider(
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val y = size.height / 2f
-                val trackH = 2.5.dp.toPx()
+                val trackH = 3.dp.toPx()
                 val activeW = size.width * fraction.coerceIn(0f, 1f)
-                val dotRadius = if (isDragging) 7.dp.toPx() else 5.5.dp.toPx()
+                val dotRadius = if (isDragging) 8.dp.toPx() else 6.dp.toPx()
 
                 drawLine(
                     color = trackColor,
@@ -163,6 +188,14 @@ fun KluchTrackSlider(
                     end = Offset(activeW, y),
                     strokeWidth = trackH,
                     cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = dotRadius + 1.5.dp.toPx(),
+                    center = Offset(
+                        x = activeW.coerceIn(dotRadius, (size.width - dotRadius).coerceAtLeast(dotRadius)),
+                        y = y
+                    )
                 )
                 drawCircle(
                     color = activeColor,
@@ -180,14 +213,16 @@ fun KluchTrackSlider(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = formatTrackTime(if (isDragging) (dragFraction * safeDuration).toLong() else positionMs),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                text = formatTrackTime(effectivePos),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = timeColor
             )
             Text(
                 text = formatTrackTime(durationMs),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = timeColor
             )
         }
     }
