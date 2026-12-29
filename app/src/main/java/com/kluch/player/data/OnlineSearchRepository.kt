@@ -16,14 +16,15 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -37,9 +38,6 @@ class OnlineSearchRepository(
 
     private val endpointCooldownUntil = ConcurrentHashMap<String, Long>()
     private val ytDlpMutex = Mutex()
-
-    @Volatile
-    private var lastErrorText = ""
 
     suspend fun searchAllWithStatus(
         query: String,
@@ -63,19 +61,21 @@ class OnlineSearchRepository(
             )
         }
 
+        val errors = Collections.synchronizedList(mutableListOf<String>())
+
         val customDeferred = async(Dispatchers.IO) {
             withTimeoutOrNull(8_000L) {
-                if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q) else emptyList()
+                if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q, errors) else emptyList()
             } ?: emptyList()
         }
         val ytDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(14_000L) {
-                searchYouTube(q)
+            withTimeoutOrNull(15_000L) {
+                searchYouTube(q, errors)
             } ?: emptyList()
         }
         val scDeferred = async(Dispatchers.IO) {
             withTimeoutOrNull(12_000L) {
-                if (soundcloudEnabled) searchSoundCloudViaYtDlp(q) else emptyList()
+                if (soundcloudEnabled) searchSoundCloudViaYtDlp(q, errors) else emptyList()
             } ?: emptyList()
         }
 
@@ -101,7 +101,7 @@ class OnlineSearchRepository(
         }
 
         val errorMsg = if (dedup.isEmpty()) {
-            lastErrorText.ifBlank { "Ничего не найдено" }
+            errors.firstOrNull().orEmpty().ifBlank { "Ничего не найдено" }
         } else {
             ""
         }
@@ -138,16 +138,15 @@ class OnlineSearchRepository(
             }
         }
 
+        val ytDirect = resolveViaYtDlp("https://www.youtube.com/watch?v=$videoId", "YT")
+        if (!ytDirect.isNullOrBlank()) return@withContext ytDirect
+
         for (base in healthyInstances("streams")) {
             val raw = getTextForEndpoint(base, "streams", "$base/streams/$videoId") ?: continue
             val direct = parseBestAudioFromPiped(raw)
-            if (!direct.isNullOrBlank()) {
-                lastErrorText = ""
-                return@withContext direct
-            }
+            if (!direct.isNullOrBlank()) return@withContext direct
         }
-
-        resolveViaYtDlp("https://www.youtube.com/watch?v=$videoId", "YT")
+        null
     }
 
     private fun healthyInstances(kind: String): List<String> {
@@ -159,7 +158,7 @@ class OnlineSearchRepository(
     private fun markEndpointUnhealthy(
         base: String,
         kind: String,
-        cooldownMs: Long = TimeUnit.MINUTES.toMillis(2)
+        cooldownMs: Long = TimeUnit.MINUTES.toMillis(5)
     ) {
         endpointCooldownUntil["$kind|$base"] = System.currentTimeMillis() + cooldownMs
     }
@@ -180,54 +179,48 @@ class OnlineSearchRepository(
                         }
                         val resp = YoutubeDL.getInstance().execute(req)
                         resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") }
-                    }.getOrElse { e ->
-                        lastErrorText = "$sourceTag yt-dlp: ${e.javaClass.simpleName}"
-                        null
-                    }
-                    if (!resolved.isNullOrBlank()) {
-                        lastErrorText = ""
-                        return@withLock resolved
-                    }
+                    }.getOrNull()
+                    if (!resolved.isNullOrBlank()) return@withLock resolved
                 }
                 null
             }
         }
 
-    private suspend fun searchYouTube(query: String): List<SearchTrackCandidate> {
-        val piped = searchYouTubeViaPiped(query)
+    private suspend fun searchYouTube(
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> {
+        val ytDlp = searchYouTubeViaYtDlp(query, errors)
+        if (ytDlp.isNotEmpty()) return ytDlp
+
+        val piped = searchYouTubeViaPiped(query, errors)
         if (piped.isNotEmpty()) return piped
 
-        val fallback = searchYouTubeViaYtDlp(query)
-        if (fallback.isNotEmpty()) {
-            lastErrorText = ""
-            return fallback
-        }
-
-        if (lastErrorText.isBlank()) {
-            lastErrorText = "YouTube поиск недоступен"
-        }
         return emptyList()
     }
 
-    private fun searchYouTubeViaPiped(query: String): List<SearchTrackCandidate> {
+    private fun searchYouTubeViaPiped(
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         for (base in healthyInstances("search")) {
             val url = "$base/search?q=$encoded&filter=music_songs"
-            val raw = getTextForEndpoint(base, "search", url) ?: continue
+            val raw = getTextForEndpoint(base, "search", url, errors) ?: continue
             val tracks = parsePipedSearch(raw)
-            if (tracks.isNotEmpty()) {
-                lastErrorText = ""
-                return tracks
-            }
+            if (tracks.isNotEmpty()) return tracks
         }
         return emptyList()
     }
 
-    private suspend fun searchYouTubeViaYtDlp(query: String): List<SearchTrackCandidate> =
-        withTimeoutOrNull(12_000L) {
+    private suspend fun searchYouTubeViaYtDlp(
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> =
+        withTimeoutOrNull(13_000L) {
             ytDlpMutex.withLock {
                 runCatching {
-                    val req = YoutubeDLRequest("ytsearch8:$query").apply {
+                    val req = YoutubeDLRequest("ytsearch10:$query").apply {
                         addOption("--dump-json")
                         addOption("--no-playlist")
                         addOption("--skip-download")
@@ -269,16 +262,17 @@ class OnlineSearchRepository(
                         }
                         .toList()
                 }.getOrElse { e ->
-                    if (lastErrorText.isBlank()) {
-                        lastErrorText = "YT yt-dlp: ${e.javaClass.simpleName}"
-                    }
+                    errors += "YT: ${e.javaClass.simpleName}"
                     emptyList()
                 }
             }
         } ?: emptyList()
 
-    private suspend fun searchSoundCloudViaYtDlp(query: String): List<SearchTrackCandidate> =
-        withTimeoutOrNull(10_000L) {
+    private suspend fun searchSoundCloudViaYtDlp(
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> =
+        withTimeoutOrNull(11_000L) {
             ytDlpMutex.withLock {
                 runCatching {
                     val req = YoutubeDLRequest("scsearch8:$query").apply {
@@ -317,9 +311,7 @@ class OnlineSearchRepository(
                         }
                         .toList()
                 }.getOrElse { e ->
-                    if (lastErrorText.isBlank()) {
-                        lastErrorText = "SC поиск: ${e.javaClass.simpleName}"
-                    }
+                    errors += "SC: ${e.javaClass.simpleName}"
                     emptyList()
                 }
             }
@@ -388,10 +380,14 @@ class OnlineSearchRepository(
         return if (Regex("""^[a-zA-Z0-9_-]{11}$""").matches(s)) s else null
     }
 
-    private fun searchCustomFeed(feedUrl: String, query: String): List<SearchTrackCandidate> = runCatching {
-        val raw = getText(feedUrl)?.trim() ?: return emptyList()
+    private fun searchCustomFeed(
+        feedUrl: String,
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> = runCatching {
+        val raw = getText(feedUrl, errors)?.trim() ?: return emptyList()
         if (raw.startsWith("<!DOCTYPE", true) || raw.startsWith("<html", true)) {
-            lastErrorText = "CUSTOM фид вернул HTML"
+            errors += "CUSTOM фид вернул HTML"
             return emptyList()
         }
         val items = when {
@@ -494,20 +490,20 @@ class OnlineSearchRepository(
         scoreBonus = score + (if (liked) 3 else 0)
     )
 
-    private fun getTextForEndpoint(base: String, kind: String, url: String): String? {
-        val body = getText(url)
+    private fun getTextForEndpoint(
+        base: String,
+        kind: String,
+        url: String,
+        errors: MutableList<String>? = null
+    ): String? {
+        val body = getText(url, errors)
         if (body == null) {
-            val cooldown = if (lastErrorText.contains("HTTP 500")) {
-                TimeUnit.SECONDS.toMillis(90)
-            } else {
-                TimeUnit.MINUTES.toMillis(2)
-            }
-            markEndpointUnhealthy(base, kind, cooldown)
+            markEndpointUnhealthy(base, kind, TimeUnit.MINUTES.toMillis(5))
         }
         return body
     }
 
-    private fun getText(url: String): String? = runCatching {
+    private fun getText(url: String, errors: MutableList<String>? = null): String? = runCatching {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) KLUCH")
@@ -515,13 +511,13 @@ class OnlineSearchRepository(
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                lastErrorText = "${url.substringAfter("://").substringBefore('/')}: HTTP ${resp.code}"
+                errors?.add("${url.substringAfter("://").substringBefore('/')}: HTTP ${resp.code}")
                 return@use null
             }
             resp.body?.string()
         }
     }.getOrElse { e ->
-        lastErrorText = "${url.substringAfter("://").substringBefore('/')}: ${e.javaClass.simpleName}"
+        errors?.add("${url.substringAfter("://").substringBefore('/')}: ${e.javaClass.simpleName}")
         null
     }
 
