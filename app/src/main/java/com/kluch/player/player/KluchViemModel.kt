@@ -129,6 +129,9 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private var controller: MediaController? = null
     private var pendingPlayAction: (() -> Unit)? = null
 
+    @Volatile
+    private var ignorePositionUntilMs: Long = 0L
+
     private var searchJob: Job? = null
     private var waveJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -154,7 +157,9 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 _isOnline.value = checkOnline()
                 controller?.let { c ->
                     _isPlaying.value = c.isPlaying
-                    _positionMs.value = c.currentPosition.coerceAtLeast(0L)
+                    if (System.currentTimeMillis() >= ignorePositionUntilMs) {
+                        _positionMs.value = c.currentPosition.coerceAtLeast(0L)
+                    }
                     _durationMs.value = c.duration.coerceAtLeast(0L)
                 }
                 delay(1000)
@@ -283,6 +288,8 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                         return
                     }
                     retryCountForCurrent = 0
+                    ignorePositionUntilMs = 0L
+                    _positionMs.value = 0L
                     sessionStartMs = System.currentTimeMillis()
                     val nextId = mediaItem?.mediaId?.toLongOrNull()
                     if (nextId != null) {
@@ -563,7 +570,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 val collected = mutableListOf<TrackEntity>()
                 var lastStatus = SourceStatusReport()
                 for (q in queries) {
-                    val batch = withTimeoutOrNull(14_000L) {
+                    val batch = withTimeoutOrNull(16_000L) {
                         searchRepo.searchAllWithStatus(
                             query = q,
                             localTracks = emptyList(),
@@ -614,10 +621,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         searchJob = viewModelScope.launch {
             _isSearching.value = true
             try {
-                delay(300)
+                delay(350)
                 val local = dao.getAllActive(System.currentTimeMillis())
                 if (_isOnline.value) {
-                    val batch = withTimeoutOrNull(20_000L) {
+                    val batch = withTimeoutOrNull(22_000L) {
                         searchRepo.searchAllWithStatus(
                             query = query,
                             localTracks = local,
@@ -833,6 +840,8 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             }
             val items = refreshed.map { it.toMediaItem() }
             retryCountForCurrent = 0
+            ignorePositionUntilMs = 0L
+            _positionMs.value = 0L
             sessionStartMs = System.currentTimeMillis()
             lastPlayedMap[startTrack.internalId] = sessionStartMs
             _currentTrack.value = startTrack
@@ -863,7 +872,10 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun seekTo(ms: Long) {
-        controller?.seekTo(ms)
+        val safeMs = ms.coerceAtLeast(0L)
+        _positionMs.value = safeMs
+        ignorePositionUntilMs = System.currentTimeMillis() + 900L
+        runWithController { it.seekTo(safeMs) }
     }
 
     fun toggleLike() {
