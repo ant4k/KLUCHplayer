@@ -5,6 +5,10 @@ on:
   push:
     branches: [ "main" ]
 
+concurrency:
+  group: kluch-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,20 +19,32 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+          cache: 'gradle'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Clean old APK outputs
+        run: rm -rf app/build/outputs/apk/debug/*.apk
 
       - name: Build Debug APK
         run: |
+          set -e
           if [ -x "./gradlew" ]; then
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew :app:assembleDebug --no-daemon --rerun-tasks
           else
-            gradle :app:assembleDebug --no-daemon
+            gradle :app:assembleDebug --no-daemon --rerun-tasks
           fi
+
+      - name: Verify APK integrity
+        run: |
+          set -e
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          unzip -t "$APK" >/dev/null
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: kluch-debug-apk
+          name: kluch-debug-apk-${{ github.run_number }}
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
           if-no-files-found: error
