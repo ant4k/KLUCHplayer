@@ -5,7 +5,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,24 +12,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.kluch.player.data.KluchThemeId
-import kotlinx.coroutines.delay
-import kotlin.math.sin
 import kotlin.random.Random
 
 data class KluchPalette(
@@ -51,45 +43,38 @@ private class Flake(
     val alpha: Float
 )
 
-private data class WipedSpot(
-    val xRatio: Float,
-    val yRatio: Float,
-    val radiusRatio: Float,
-    val createdAtMs: Long
-)
-
 fun paletteFor(theme: KluchThemeId): KluchPalette = when (theme) {
     KluchThemeId.CLASSIC -> KluchPalette(
-        bgTop = Color(0xFF23133D),
-        bgBottom = Color(0xFF090612),
-        card = Color(0xFF1D1330),
-        text = Color(0xFFFFFFFF),
-        muted = Color(0xFFD6CBEB),
-        accent = Color(0xFFFFD166)
+        Color(0xFF23133D),
+        Color(0xFF090612),
+        Color(0xFF1D1330),
+        Color(0xFFFFFFFF),
+        Color(0xFFD6CBEB),
+        Color(0xFFFFD166)
     )
     KluchThemeId.NIGHT -> KluchPalette(
-        bgTop = Color(0xFF071E36),
-        bgBottom = Color(0xFF02050B),
-        card = Color(0xFF0C1A2B),
-        text = Color(0xFFFFFFFF),
-        muted = Color(0xFFB7D3EB),
-        accent = Color(0xFF64DFDF)
+        Color(0xFF071E36),
+        Color(0xFF02050B),
+        Color(0xFF0C1A2B),
+        Color(0xFFFFFFFF),
+        Color(0xFFB7D3EB),
+        Color(0xFF64DFDF)
     )
     KluchThemeId.SUNSET -> KluchPalette(
-        bgTop = Color(0xFF5A182B),
-        bgBottom = Color(0xFF14060B),
-        card = Color(0xFF2D101B),
-        text = Color(0xFFFFFFFF),
-        muted = Color(0xFFF2C8D4),
-        accent = Color(0xFFFF9E00)
+        Color(0xFF5A182B),
+        Color(0xFF14060B),
+        Color(0xFF2D101B),
+        Color(0xFFFFFFFF),
+        Color(0xFFF2C8D4),
+        Color(0xFFFF9E00)
     )
     KluchThemeId.WINTER -> KluchPalette(
-        bgTop = Color(0xFF12355B),
-        bgBottom = Color(0xFF050C17),
-        card = Color(0xFF122742),
-        text = Color(0xFFFFFFFF),
-        muted = Color(0xFFC9E3F8),
-        accent = Color(0xFF90E0EF)
+        Color(0xFF12355B),
+        Color(0xFF050C17),
+        Color(0xFF122742),
+        Color(0xFFFFFFFF),
+        Color(0xFFC9E3F8),
+        Color(0xFF90E0EF)
     )
 }
 
@@ -102,7 +87,7 @@ val KluchCardShape = RoundedCornerShape(20.dp)
 fun KluchBackdrop(
     theme: KluchThemeId,
     snowEnabled: Boolean = false,
-    fogEnabled: Boolean = true,
+    driftIntensity: Float = 1f,
     trackSwitchResetTrigger: Int = 0,
     likeFlashTrigger: Int = 0,
     content: @Composable BoxScope.() -> Unit
@@ -110,7 +95,7 @@ fun KluchBackdrop(
     val palette = paletteFor(theme)
     val flakes = remember {
         val rng = Random(2026)
-        List(56) {
+        List(64) {
             Flake(
                 x = rng.nextFloat(),
                 y = rng.nextFloat(),
@@ -121,14 +106,17 @@ fun KluchBackdrop(
             )
         }
     }
+    val bins = 64
+    val driftProfile = remember { FloatArray(bins) { 0.015f } }
+    val smoothProfile = remember { FloatArray(bins) { 0.015f } }
     val frameTick = remember { mutableLongStateOf(0L) }
-    var driftLevel by remember { mutableFloatStateOf(0.10f) }
-    var fogLevel by remember { mutableFloatStateOf(0.04f) }
-    val wipedSpots = remember { mutableStateListOf<WipedSpot>() }
 
     LaunchedEffect(trackSwitchResetTrigger) {
         if (trackSwitchResetTrigger > 0) {
-            driftLevel = (driftLevel * 0.55f).coerceAtLeast(0.04f)
+            for (i in 0 until bins) {
+                driftProfile[i] = (driftProfile[i] * 0.45f).coerceAtLeast(0.01f)
+            }
+            frameTick.longValue = System.nanoTime()
         }
     }
 
@@ -140,40 +128,42 @@ fun KluchBackdrop(
         }
     }
 
-    LaunchedEffect(snowEnabled, fogEnabled) {
-        while (true) {
-            delay(2_500L)
-            driftLevel = if (snowEnabled) {
-                (driftLevel + 0.025f).coerceAtMost(0.90f)
-            } else {
-                (driftLevel - 0.07f).coerceAtLeast(0f)
-            }
-            fogLevel = if (fogEnabled) {
-                (fogLevel + 0.025f).coerceAtMost(0.62f)
-            } else {
-                (fogLevel - 0.12f).coerceAtLeast(0f)
-            }
-            val now = System.currentTimeMillis()
-            wipedSpots.removeAll { now - it.createdAtMs > 18_000L }
-        }
-    }
-
-    LaunchedEffect(snowEnabled) {
-        if (!snowEnabled) return@LaunchedEffect
+    LaunchedEffect(snowEnabled, driftIntensity) {
+        val clampedIntensity = driftIntensity.coerceIn(0f, 1f)
         var lastNanos = 0L
         while (true) {
             withFrameNanos { now ->
                 if (lastNanos != 0L) {
                     val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-                    flakes.forEach { f ->
-                        f.y += f.speedYPerSec * dt
-                        f.x += f.driftXPerSec * dt
-                        if (f.y > 1.05f) {
-                            f.y = -0.05f
-                            f.x = Random.nextFloat()
+                    if (snowEnabled) {
+                        flakes.forEach { f ->
+                            f.y += f.speedYPerSec * dt
+                            f.x += f.driftXPerSec * dt
+                            if (f.x < 0f) f.x = 1f
+                            if (f.x > 1f) f.x = 0f
+
+                            val idx = (f.x * bins).toInt().coerceIn(0, bins - 1)
+                            val surfaceY = 1f - (driftProfile[idx] * clampedIntensity).coerceIn(0f, 0.28f)
+                            if (f.y >= surfaceY) {
+                                val deposit = (f.radius * 0.0022f).coerceAtLeast(0.0025f)
+                                driftProfile[idx] = (driftProfile[idx] + deposit).coerceAtMost(0.28f)
+                                val left = (idx - 1).coerceAtLeast(0)
+                                val right = (idx + 1).coerceAtMost(bins - 1)
+                                driftProfile[left] = (driftProfile[left] + deposit * 0.45f).coerceAtMost(0.28f)
+                                driftProfile[right] = (driftProfile[right] + deposit * 0.45f).coerceAtMost(0.28f)
+                                f.y = -0.05f
+                                f.x = Random.nextFloat()
+                            }
                         }
-                        if (f.x < 0f) f.x = 1f
-                        if (f.x > 1f) f.x = 0f
+                    }
+
+                    val blend = (dt * 4.5f).coerceIn(0f, 1f)
+                    for (i in 0 until bins) {
+                        val prev = driftProfile[(i - 1).coerceAtLeast(0)]
+                        val curr = driftProfile[i]
+                        val next = driftProfile[(i + 1).coerceAtMost(bins - 1)]
+                        val avg = (prev * 0.25f + curr * 0.5f + next * 0.25f) * clampedIntensity
+                        smoothProfile[i] += (avg - smoothProfile[i]) * blend
                     }
                     frameTick.longValue = now
                 }
@@ -194,42 +184,44 @@ fun KluchBackdrop(
             )
         }
 
-        if (snowEnabled || driftLevel > 0.01f) {
+        if (snowEnabled || driftIntensity > 0.001f) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { clip = true }
             ) {
-                val tickSec = (frameTick.longValue / 1_000_000_000f)
+                val _tick = frameTick.longValue
+                val w = size.width
+                val h = size.height
+
                 if (snowEnabled) {
                     flakes.forEach { f ->
                         drawCircle(
                             color = Color.White.copy(alpha = f.alpha),
                             radius = f.radius,
-                            center = Offset(f.x * size.width, f.y * size.height)
+                            center = Offset(f.x * w, f.y * h)
                         )
                     }
                 }
-                if (driftLevel > 0.01f) {
-                    val h = size.height
-                    val w = size.width
-                    val baseH = h * (0.035f + driftLevel * 0.12f)
-                    val wave = sin(tickSec * 1.4f) * 0.08f
+
+                val maxH = smoothProfile.maxOrNull() ?: 0f
+                if (maxH > 0.001f && driftIntensity > 0.001f) {
                     val path = Path().apply {
                         moveTo(0f, h)
-                        lineTo(0f, h - baseH * 0.72f)
-                        quadraticTo(
-                            w * 0.25f,
-                            h - baseH * (1.12f + wave),
-                            w * 0.52f,
-                            h - baseH * 0.78f
-                        )
-                        quadraticTo(
-                            w * 0.78f,
-                            h - baseH * (1.22f - wave),
-                            w,
-                            h - baseH * 0.68f
-                        )
+                        for (i in 0 until bins) {
+                            val x = (i.toFloat() / (bins - 1).coerceAtLeast(1)) * w
+                            val y = h - smoothProfile[i] * h
+                            if (i == 0) {
+                                lineTo(x, y)
+                            } else {
+                                val prevX = ((i - 1).toFloat() / (bins - 1).coerceAtLeast(1)) * w
+                                val prevY = h - smoothProfile[i - 1] * h
+                                val midX = (prevX + x) * 0.5f
+                                val midY = (prevY + y) * 0.5f
+                                quadraticTo(prevX, prevY, midX, midY)
+                            }
+                        }
+                        lineTo(w, h - smoothProfile[bins - 1] * h)
                         lineTo(w, h)
                         close()
                     }
@@ -237,10 +229,10 @@ fun KluchBackdrop(
                         path = path,
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.48f),
-                                Color.White.copy(alpha = 0.86f)
+                                Color.White.copy(alpha = 0.55f),
+                                Color.White.copy(alpha = 0.92f)
                             ),
-                            startY = h - baseH * 1.25f,
+                            startY = h - maxH * h,
                             endY = h
                         )
                     )
@@ -249,59 +241,6 @@ fun KluchBackdrop(
         }
 
         content()
-
-        if (fogEnabled && fogLevel > 0.08f) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = 1f }
-                    .pointerInput(fogEnabled) {
-                        detectDragGestures { change, _ ->
-                            change.consume()
-                            val w = size.width.coerceAtLeast(1).toFloat()
-                            val h = size.height.coerceAtLeast(1).toFloat()
-                            wipedSpots.add(
-                                WipedSpot(
-                                    xRatio = (change.position.x / w).coerceIn(0f, 1f),
-                                    yRatio = (change.position.y / h).coerceIn(0f, 1f),
-                                    radiusRatio = 0.16f,
-                                    createdAtMs = System.currentTimeMillis()
-                                )
-                            )
-                            if (wipedSpots.size > 48) {
-                                wipedSpots.removeAt(0)
-                            }
-                        }
-                    }
-            ) {
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color.White.copy(alpha = fogLevel * 0.26f),
-                            Color.White.copy(alpha = fogLevel * 0.62f)
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.45f),
-                        radius = maxOf(size.width, size.height) * 0.72f
-                    )
-                )
-                wipedSpots.forEach { spot ->
-                    val cx = spot.xRatio * size.width
-                    val cy = spot.yRatio * size.height
-                    val r = size.width * spot.radiusRatio
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(Color.Black, Color.Transparent),
-                            center = Offset(cx, cy),
-                            radius = r
-                        ),
-                        radius = r,
-                        center = Offset(cx, cy),
-                        blendMode = BlendMode.DstOut
-                    )
-                }
-            }
-        }
 
         if (likeFlash.value > 0.01f) {
             Box(
