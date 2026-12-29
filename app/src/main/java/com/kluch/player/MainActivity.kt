@@ -54,6 +54,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Download
@@ -73,7 +74,6 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -81,8 +81,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -116,11 +114,14 @@ import com.kluch.player.data.SearchTrackCandidate
 import com.kluch.player.player.KluchViewModel
 import com.kluch.player.player.SleepTimerMode
 import com.kluch.player.ui.KluchBackdrop
+import com.kluch.player.ui.KluchBackHandler
+import com.kluch.player.ui.KluchNavController
 import com.kluch.player.ui.KluchPalette
+import com.kluch.player.ui.KluchRoute
+import com.kluch.player.ui.KluchTrackSlider
 import com.kluch.player.ui.paletteFor
+import com.kluch.player.ui.rememberKluchNavController
 import kotlinx.coroutines.delay
-
-enum class Screen { HOME, WAVE, OFFLINE, SEARCH, SETTINGS }
 
 private val GENRES = listOf("Спокойное", "Поп", "Рок", "Рэп", "Электроника", "Ночь")
 
@@ -160,8 +161,10 @@ private fun KluchRoot(vm: KluchViewModel) {
     val snowEnabled by vm.snowEnabled.collectAsState()
     val currentTrack by vm.currentTrack.collectAsState()
     val notice by vm.playerNotice.collectAsState()
-    var screen by remember { mutableStateOf(Screen.HOME) }
+    val nav = rememberKluchNavController()
     var miniHidden by remember { mutableStateOf(false) }
+
+    KluchBackHandler(nav = nav)
 
     LaunchedEffect(currentTrack?.internalId) {
         if (currentTrack != null) miniHidden = false
@@ -182,26 +185,59 @@ private fun KluchRoot(vm: KluchViewModel) {
                 .navigationBarsPadding()
         ) {
             AnimatedContent(
-                targetState = screen,
+                targetState = nav.currentRoute,
                 transitionSpec = {
                     (fadeIn(tween(240)) + slideInVertically(tween(260)) { it / 18 }) togetherWith
                         (fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 24 })
                 },
                 label = "screen_transition"
-            ) { currentScreen ->
-                when (currentScreen) {
-                    Screen.HOME -> HomeScreen(
+            ) { currentRoute ->
+                when (currentRoute) {
+                    KluchRoute.Home -> HomeScreen(
                         vm = vm,
                         palette = palette,
-                        onOpenSearch = { screen = Screen.SEARCH },
-                        onOpenWave = { vm.startWave(); screen = Screen.WAVE },
-                        onOpenOffline = { screen = Screen.OFFLINE },
-                        onOpenSettings = { screen = Screen.SETTINGS }
+                        onOpenSearch = { nav.navigateTo(KluchRoute.Search) },
+                        onOpenWave = {
+                            vm.startWave()
+                            nav.showFullPlayer = true
+                        },
+                        onOpenOffline = { nav.navigateTo(KluchRoute.Library) },
+                        onOpenSettings = { nav.navigateTo(KluchRoute.Settings) }
                     )
-                    Screen.WAVE -> WaveScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
-                    Screen.OFFLINE -> OfflineScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
-                    Screen.SEARCH -> SearchScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
-                    Screen.SETTINGS -> SettingsScreen(vm = vm, palette = palette, onBack = { screen = Screen.HOME })
+                    KluchRoute.Library -> OfflineScreen(
+                        vm = vm,
+                        palette = palette,
+                        onBack = { nav.handleBack() }
+                    )
+                    KluchRoute.Search -> SearchScreen(
+                        vm = vm,
+                        palette = palette,
+                        onBack = { nav.handleBack() }
+                    )
+                    KluchRoute.Settings -> SettingsScreen(
+                        vm = vm,
+                        palette = palette,
+                        onBack = { nav.handleBack() }
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = nav.showFullPlayer,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(280)) { it },
+                exit = fadeOut(tween(180)) + slideOutVertically(tween(220)) { it }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.bgBottom.copy(alpha = 0.98f))
+                ) {
+                    WaveScreen(
+                        vm = vm,
+                        nav = nav,
+                        palette = palette,
+                        onBack = { nav.showFullPlayer = false }
+                    )
                 }
             }
 
@@ -243,7 +279,7 @@ private fun KluchRoot(vm: KluchViewModel) {
             }
 
             AnimatedVisibility(
-                visible = screen != Screen.WAVE && currentTrack != null && !miniHidden,
+                visible = !nav.showFullPlayer && currentTrack != null && !miniHidden,
                 enter = fadeIn(tween(220)) + slideInVertically(tween(260)) { it },
                 exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { it },
                 modifier = Modifier
@@ -253,7 +289,7 @@ private fun KluchRoot(vm: KluchViewModel) {
                 MiniPlayerDock(
                     vm = vm,
                     palette = palette,
-                    onOpenPlayer = { screen = Screen.WAVE },
+                    onOpenPlayer = { nav.showFullPlayer = true },
                     onDismiss = { miniHidden = true }
                 )
             }
@@ -409,6 +445,7 @@ private fun HomeScreen(
     val selectedGenre by vm.selectedGenre.collectAsState()
     val isOnline by vm.isOnline.collectAsState()
     val waveReason by vm.waveReason.collectAsState()
+    val presets by vm.wavePresets.collectAsState()
     val tracks by vm.allTracks.collectAsState()
     val offlineCount = remember(tracks) { tracks.count { (it.isDownloaded || it.source == "LOCAL") && !it.bannedForever } }
 
@@ -528,7 +565,7 @@ private fun HomeScreen(
             overflow = TextOverflow.Ellipsis
         )
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 4.dp)
@@ -552,6 +589,33 @@ private fun HomeScreen(
                         selectedBorderColor = palette.accent
                     )
                 )
+            }
+        }
+
+        if (presets.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp)
+            ) {
+                items(presets) { preset ->
+                    GlassCard(
+                        palette = palette,
+                        radius = 999,
+                        onClick = {
+                            vm.applyWavePreset(preset)
+                            onOpenWave()
+                        }
+                    ) {
+                        Text(
+                            text = preset.title,
+                            color = palette.text,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -592,7 +656,12 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> Unit) {
+private fun WaveScreen(
+    vm: KluchViewModel,
+    nav: KluchNavController,
+    palette: KluchPalette,
+    onBack: () -> Unit
+) {
     val track by vm.currentTrack.collectAsState()
     val playing by vm.isPlaying.collectAsState()
     val pos by vm.positionMs.collectAsState()
@@ -602,7 +671,6 @@ private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> 
     val queue by vm.upcomingQueue.collectAsState()
     val timerMode by vm.sleepTimerMode.collectAsState()
     val timerLeft by vm.sleepTimerRemainingMs.collectAsState()
-    var showQueue by remember { mutableStateOf(false) }
 
     val infinite = rememberInfiniteTransition(label = "disc_spin")
     val spinDeg by infinite.animateFloat(
@@ -628,16 +696,21 @@ private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> 
                 Text("МОЯ ВОЛНА", color = palette.accent, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, letterSpacing = 1.2.sp)
                 Text(reason, color = palette.muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            IconButton(onClick = { showQueue = !showQueue }) {
-                Icon(
-                    Icons.Rounded.PlaylistPlay,
-                    contentDescription = "Очередь",
-                    tint = if (showQueue) palette.accent else palette.text
-                )
+            Row {
+                IconButton(onClick = { vm.saveCurrentWavePreset() }) {
+                    Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Сохранить снимок", tint = palette.accent)
+                }
+                IconButton(onClick = { nav.showQueueSheet = !nav.showQueueSheet }) {
+                    Icon(
+                        Icons.Rounded.PlaylistPlay,
+                        contentDescription = "Очередь",
+                        tint = if (nav.showQueueSheet) palette.accent else palette.text
+                    )
+                }
             }
         }
 
-        if (showQueue) {
+        if (nav.showQueueSheet) {
             Text("Далее в очереди (${queue.size})", color = palette.accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
             Spacer(Modifier.height(10.dp))
             LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -649,7 +722,7 @@ private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> 
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             vm.jumpToQueueIndex(index)
-                            showQueue = false
+                            nav.showQueueSheet = false
                         }
                     ) {
                         Row(
@@ -735,19 +808,11 @@ private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> 
 
         Spacer(Modifier.height(10.dp))
         val total = if (dur > 0) dur else (track?.durationMs ?: 0L)
-        Slider(
-            value = if (total > 0) (pos.toFloat() / total).coerceIn(0f, 1f) else 0f,
-            onValueChange = { if (total > 0) vm.seekTo((it * total).toLong()) },
-            colors = SliderDefaults.colors(
-                thumbColor = palette.accent,
-                activeTrackColor = palette.accent,
-                inactiveTrackColor = Color.White.copy(alpha = 0.14f)
-            )
+        KluchTrackSlider(
+            positionMs = pos,
+            durationMs = total,
+            onSeekTo = { vm.seekTo(it) }
         )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatDuration(pos), color = palette.muted, fontSize = 12.sp)
-            Text(formatDuration(total), color = palette.muted, fontSize = 12.sp)
-        }
 
         Spacer(Modifier.height(6.dp))
         Row(
@@ -812,7 +877,11 @@ private fun WaveScreen(vm: KluchViewModel, palette: KluchPalette, onBack: () -> 
         }
 
         Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.clickable { nav.showSleepSheet = !nav.showSleepSheet }
+        ) {
             Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = palette.muted, modifier = Modifier.size(15.dp))
             Text(
                 if (timerMode == SleepTimerMode.OFF) "Таймер сна"
