@@ -61,27 +61,6 @@ data class SearchTrackCandidate(
     val scoreBonus: Int = 0
 )
 
-/**
- * Минимальный контракт локальной сущности для компиляции.
- * Если у вас уже объявлен TrackEntity в Room — удалите этот класс.
- */
-data class TrackEntity(
-    val title: String,
-    val artist: String,
-    val genre: String = "Без жанра",
-    val durationMs: Long = 0L,
-    val source: String = "LOCAL",
-    val uri: String? = null,
-    val streamUrl: String? = null,
-    val localFilePath: String? = null,
-    val pageUrl: String? = null,
-    val artworkUrl: String? = null,
-    val bitrateKbps: Int = 320,
-    val isDownloaded: Boolean = false,
-    val liked: Boolean = false,
-    val score: Int = 0
-)
-
 class KluchApplication : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
