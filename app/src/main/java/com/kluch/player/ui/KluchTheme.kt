@@ -87,7 +87,7 @@ val KluchCardShape = RoundedCornerShape(20.dp)
 fun KluchBackdrop(
     theme: KluchThemeId,
     snowEnabled: Boolean = false,
-    driftIntensity: Float = 1f,
+    driftIntensity: Float = 0.35f,
     trackSwitchResetTrigger: Int = 0,
     likeFlashTrigger: Int = 0,
     content: @Composable BoxScope.() -> Unit
@@ -95,26 +95,27 @@ fun KluchBackdrop(
     val palette = paletteFor(theme)
     val flakes = remember {
         val rng = Random(2026)
-        List(64) {
+        List(44) {
             Flake(
                 x = rng.nextFloat(),
                 y = rng.nextFloat(),
-                radius = rng.nextFloat() * 3.1f + 1.4f,
-                speedYPerSec = rng.nextFloat() * 0.16f + 0.06f,
-                driftXPerSec = (rng.nextFloat() - 0.5f) * 0.07f,
-                alpha = rng.nextFloat() * 0.55f + 0.25f
+                radius = rng.nextFloat() * 2.4f + 1.1f,
+                speedYPerSec = rng.nextFloat() * 0.14f + 0.05f,
+                driftXPerSec = (rng.nextFloat() - 0.5f) * 0.06f,
+                alpha = rng.nextFloat() * 0.45f + 0.2f
             )
         }
     }
-    val bins = 64
-    val driftProfile = remember { FloatArray(bins) { 0.015f } }
-    val smoothProfile = remember { FloatArray(bins) { 0.015f } }
+    val bins = 48
+    val maxDriftCap = 0.045f
+    val driftProfile = remember { FloatArray(bins) { 0.004f } }
+    val smoothProfile = remember { FloatArray(bins) { 0.004f } }
     val frameTick = remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(trackSwitchResetTrigger) {
         if (trackSwitchResetTrigger > 0) {
             for (i in 0 until bins) {
-                driftProfile[i] = (driftProfile[i] * 0.45f).coerceAtLeast(0.01f)
+                driftProfile[i] = (driftProfile[i] * 0.35f).coerceAtLeast(0.002f)
             }
             frameTick.longValue = System.nanoTime()
         }
@@ -123,8 +124,8 @@ fun KluchBackdrop(
     val likeFlash = remember { Animatable(0f) }
     LaunchedEffect(likeFlashTrigger) {
         if (likeFlashTrigger > 0) {
-            likeFlash.snapTo(0.28f)
-            likeFlash.animateTo(0f, animationSpec = tween(durationMillis = 520))
+            likeFlash.snapTo(0.24f)
+            likeFlash.animateTo(0f, animationSpec = tween(durationMillis = 460))
         }
     }
 
@@ -143,21 +144,21 @@ fun KluchBackdrop(
                             if (f.x > 1f) f.x = 0f
 
                             val idx = (f.x * bins).toInt().coerceIn(0, bins - 1)
-                            val surfaceY = 1f - (driftProfile[idx] * clampedIntensity).coerceIn(0f, 0.28f)
+                            val surfaceY = 1f - (driftProfile[idx] * clampedIntensity).coerceIn(0f, maxDriftCap)
                             if (f.y >= surfaceY) {
-                                val deposit = (f.radius * 0.0022f).coerceAtLeast(0.0025f)
-                                driftProfile[idx] = (driftProfile[idx] + deposit).coerceAtMost(0.28f)
+                                val deposit = 0.0007f
+                                driftProfile[idx] = (driftProfile[idx] + deposit).coerceAtMost(maxDriftCap)
                                 val left = (idx - 1).coerceAtLeast(0)
                                 val right = (idx + 1).coerceAtMost(bins - 1)
-                                driftProfile[left] = (driftProfile[left] + deposit * 0.45f).coerceAtMost(0.28f)
-                                driftProfile[right] = (driftProfile[right] + deposit * 0.45f).coerceAtMost(0.28f)
+                                driftProfile[left] = (driftProfile[left] + deposit * 0.4f).coerceAtMost(maxDriftCap)
+                                driftProfile[right] = (driftProfile[right] + deposit * 0.4f).coerceAtMost(maxDriftCap)
                                 f.y = -0.05f
                                 f.x = Random.nextFloat()
                             }
                         }
                     }
 
-                    val blend = (dt * 4.5f).coerceIn(0f, 1f)
+                    val blend = (dt * 3.5f).coerceIn(0f, 1f)
                     for (i in 0 until bins) {
                         val prev = driftProfile[(i - 1).coerceAtLeast(0)]
                         val curr = driftProfile[i]
@@ -177,7 +178,7 @@ fun KluchBackdrop(
             drawRect(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
             drawRect(
                 brush = Brush.radialGradient(
-                    colors = listOf(palette.accent.copy(alpha = 0.18f), Color.Transparent),
+                    colors = listOf(palette.accent.copy(alpha = 0.16f), Color.Transparent),
                     center = Offset(size.width * 0.85f, size.height * 0.16f),
                     radius = size.width * 0.72f
                 )
@@ -216,9 +217,7 @@ fun KluchBackdrop(
                             } else {
                                 val prevX = ((i - 1).toFloat() / (bins - 1).coerceAtLeast(1)) * w
                                 val prevY = h - smoothProfile[i - 1] * h
-                                val midX = (prevX + x) * 0.5f
-                                val midY = (prevY + y) * 0.5f
-                                quadraticTo(prevX, prevY, midX, midY)
+                                quadraticTo(prevX, prevY, (prevX + x) * 0.5f, (prevY + y) * 0.5f)
                             }
                         }
                         lineTo(w, h - smoothProfile[bins - 1] * h)
@@ -229,8 +228,8 @@ fun KluchBackdrop(
                         path = path,
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.55f),
-                                Color.White.copy(alpha = 0.92f)
+                                Color.White.copy(alpha = 0.36f),
+                                Color.White.copy(alpha = 0.72f)
                             ),
                             startY = h - maxH * h,
                             endY = h
@@ -246,7 +245,7 @@ fun KluchBackdrop(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.accent.copy(alpha = likeFlash.value * 0.30f))
+                    .background(palette.accent.copy(alpha = likeFlash.value * 0.25f))
             )
         }
     }
