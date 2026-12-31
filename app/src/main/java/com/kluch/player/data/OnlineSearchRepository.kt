@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit
 
 class OnlineSearchRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .callTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(11, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -81,17 +81,17 @@ class OnlineSearchRepository(
         val errors = Collections.synchronizedList(mutableListOf<String>())
 
         val customDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(8_000L) {
+            withTimeoutOrNull(6_000L) {
                 if (customFeedUrl.isNotBlank()) searchCustomFeed(customFeedUrl, q, errors) else emptyList()
             } ?: emptyList()
         }
         val ytDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(18_000L) {
+            withTimeoutOrNull(11_000L) {
                 searchYouTube(q, errors)
             } ?: emptyList()
         }
         val scDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(14_000L) {
+            withTimeoutOrNull(9_000L) {
                 if (soundcloudEnabled) searchSoundCloudViaYtDlp(q, errors) else emptyList()
             } ?: emptyList()
         }
@@ -118,7 +118,7 @@ class OnlineSearchRepository(
         }
 
         val errorMsg = if (dedup.isEmpty()) {
-            errors.firstOrNull().orEmpty().ifBlank { "Ничего не найдено" }
+            errors.distinct().joinToString(" | ").ifBlank { "Ничего не найдено" }
         } else {
             ""
         }
@@ -175,12 +175,6 @@ class OnlineSearchRepository(
 
         val videoId = extractVideoId(rawMarker) ?: extractVideoId(rawPage) ?: return@withContext null
 
-        val ytDirect = resolveYouTubeViaYtDlp(videoId)
-        if (!ytDirect.isNullOrBlank()) {
-            streamCache[cacheKey] = ytDirect to System.currentTimeMillis()
-            return@withContext ytDirect
-        }
-
         val pipedDirect = resolveYouTubeViaPiped(videoId)
         if (!pipedDirect.isNullOrBlank()) {
             streamCache[cacheKey] = pipedDirect to System.currentTimeMillis()
@@ -191,6 +185,12 @@ class OnlineSearchRepository(
         if (!invidiousDirect.isNullOrBlank()) {
             streamCache[cacheKey] = invidiousDirect to System.currentTimeMillis()
             return@withContext invidiousDirect
+        }
+
+        val ytDirect = resolveYouTubeViaYtDlp(videoId)
+        if (!ytDirect.isNullOrBlank()) {
+            streamCache[cacheKey] = ytDirect to System.currentTimeMillis()
+            return@withContext ytDirect
         }
 
         null
@@ -205,13 +205,13 @@ class OnlineSearchRepository(
     private fun markEndpointUnhealthy(
         base: String,
         kind: String,
-        cooldownMs: Long = TimeUnit.MINUTES.toMillis(5)
+        cooldownMs: Long = TimeUnit.MINUTES.toMillis(3)
     ) {
         endpointCooldownUntil["$kind|$base"] = System.currentTimeMillis() + cooldownMs
     }
 
     private suspend fun resolveSoundCloudViaYtDlp(targetUrl: String): String? =
-        withTimeoutOrNull(25_000L) {
+        withTimeoutOrNull(20_000L) {
             ytDlpMutex.withLock {
                 val formats = listOf(
                     "bestaudio[protocol^=http]/bestaudio/best",
@@ -227,14 +227,13 @@ class OnlineSearchRepository(
         }
 
     private suspend fun resolveYouTubeViaYtDlp(videoId: String): String? =
-        withTimeoutOrNull(32_000L) {
+        withTimeoutOrNull(26_000L) {
             ytDlpMutex.withLock {
                 val attempts = listOf(
                     YtDlpAttempt({ "https://www.youtube.com/watch?v=$it" }, "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best", "android", false),
                     YtDlpAttempt({ "https://music.youtube.com/watch?v=$it" }, "bestaudio/best", "android_music", false),
                     YtDlpAttempt({ "https://www.youtube.com/watch?v=$it" }, "bestaudio*/best", "tv_embedded", false),
                     YtDlpAttempt({ "https://m.youtube.com/watch?v=$it" }, "bestaudio/best", "ios", true),
-                    YtDlpAttempt({ "https://www.youtube.com/watch?v=$it" }, "bestaudio/best", "web_safari", true),
                     YtDlpAttempt({ "https://www.youtube.com/watch?v=$it" }, "140/251/250/249/18/best", "android", true)
                 )
 
@@ -342,9 +341,13 @@ class OnlineSearchRepository(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> {
-        val ytDlp = searchYouTubeViaYtDlp(query, errors)
-        if (ytDlp.isNotEmpty()) return ytDlp
-        return searchYouTubeViaPiped(query, errors)
+        val piped = searchYouTubeViaPiped(query, errors)
+        if (piped.isNotEmpty()) return piped
+
+        val invidious = searchYouTubeViaInvidious(query, errors)
+        if (invidious.isNotEmpty()) return invidious
+
+        return searchYouTubeViaYtDlp(query, errors)
     }
 
     private fun searchYouTubeViaPiped(
@@ -361,14 +364,28 @@ class OnlineSearchRepository(
         return emptyList()
     }
 
+    private fun searchYouTubeViaInvidious(
+        query: String,
+        errors: MutableList<String>
+    ): List<SearchTrackCandidate> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        for (base in healthyInstances("inv_search", invidiousInstances)) {
+            val url = "$base/api/v1/search?q=$encoded&type=video"
+            val raw = getTextForEndpoint(base, "inv_search", url, errors) ?: continue
+            val tracks = parseInvidiousSearch(raw)
+            if (tracks.isNotEmpty()) return tracks
+        }
+        return emptyList()
+    }
+
     private suspend fun searchYouTubeViaYtDlp(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> =
-        withTimeoutOrNull(14_000L) {
+        withTimeoutOrNull(7_000L) {
             ytDlpMutex.withLock {
                 runCatching {
-                    val req = YoutubeDLRequest("ytsearch12:$query").apply {
+                    val req = YoutubeDLRequest("ytsearch10:$query").apply {
                         addOption("--dump-json")
                         addOption("--no-playlist")
                         addOption("--skip-download")
@@ -421,10 +438,10 @@ class OnlineSearchRepository(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> =
-        withTimeoutOrNull(12_000L) {
+        withTimeoutOrNull(7_000L) {
             ytDlpMutex.withLock {
                 runCatching {
-                    val req = YoutubeDLRequest("scsearch8:$query").apply {
+                    val req = YoutubeDLRequest("scsearch6:$query").apply {
                         addOption("--dump-json")
                         addOption("--no-playlist")
                         addOption("--skip-download")
@@ -481,6 +498,39 @@ class OnlineSearchRepository(
                 val artist = obj.optString("uploaderName", "YouTube Music").trim()
                 val durationSec = obj.optLong("duration", 0L)
                 val thumb = obj.optString("thumbnail").ifBlank { null }
+                add(
+                    SearchTrackCandidate(
+                        title = title,
+                        artist = artist,
+                        genre = "Без жанра",
+                        durationMs = durationSec * 1000L,
+                        source = "YT",
+                        streamUrl = "yt:$videoId",
+                        pageUrl = "https://www.youtube.com/watch?v=$videoId",
+                        artworkUrl = thumb,
+                        bitrateKbps = 160,
+                        isFullStream = true
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun parseInvidiousSearch(raw: String): List<SearchTrackCandidate> = runCatching {
+        val trimmed = raw.trimStart()
+        if (!trimmed.startsWith("[")) return emptyList()
+        val arr = JSONArray(trimmed)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val videoId = obj.optString("videoId").takeIf { it.length == 11 } ?: continue
+                val title = obj.optString("title", "Без названия").trim()
+                val artist = obj.optString("author", "YouTube").trim()
+                val durationSec = obj.optLong("lengthSeconds", 0L)
+                val thumb = obj.optJSONArray("videoThumbnails")
+                    ?.optJSONObject(0)
+                    ?.optString("url")
+                    ?.ifBlank { null }
                 add(
                     SearchTrackCandidate(
                         title = title,
@@ -674,7 +724,7 @@ class OnlineSearchRepository(
     ): String? {
         val body = getText(url, errors)
         if (body == null) {
-            markEndpointUnhealthy(base, kind, TimeUnit.MINUTES.toMillis(5))
+            markEndpointUnhealthy(base, kind, TimeUnit.MINUTES.toMillis(3))
         }
         return body
     }
