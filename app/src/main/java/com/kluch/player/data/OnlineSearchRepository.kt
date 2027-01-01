@@ -3,7 +3,13 @@ package com.kluch.player.data
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -17,6 +23,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -33,10 +41,16 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 class OnlineSearchRepository(
+    private val awaitYtDlp: suspend () -> Boolean,
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 8
+        })
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(11, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -48,13 +62,27 @@ class OnlineSearchRepository(
 
     private data class Reply(val code: Int, val body: String?, val error: String?)
 
-    private data class Stream(val url: String, val label: String, val score: Int, val hls: Boolean = false)
+    private data class Stream(
+        val url: String,
+        val label: String,
+        val score: Int,
+        val hls: Boolean = false,
+        val endpointKey: String? = null
+    )
+
+    private data class Cached(val stream: Stream, val expiresAt: Long)
+
+    private class Flight(val job: Deferred<String?>) {
+        var waiters = 0
+    }
 
     private val apiClient: OkHttpClient = client.newBuilder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+        .readTimeout(3_500, TimeUnit.MILLISECONDS)
+        .callTimeout(3_500, TimeUnit.MILLISECONDS)
         .build()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val userAgent = "KLUCH/1.0 (Android)"
     private val instanceListUrl = "https://piped-instances.kavin.rocks/"
@@ -72,17 +100,6 @@ class OnlineSearchRepository(
 
     private val invidiousInstances = listOf(
         "https://yewtu.be",
-        "https://yewtu.eu",
-        "https://yewtu.xyz",
-        "https://yewtu.space",
-        "https://yewtu.pussthecat.org",
-        "https://yewtu.wizardk.xyz",
-        "https://inv.riverside.rocks",
-        "https://yewtu.nicode.club",
-        "https://yewtu.gitlab.io",
-        "https://yewtu.greyh.at",
-        "https://yewtu.fdn.fr",
-        "https://yewtu.lemnoslife.com",
         "https://inv.nadeko.net",
         "https://invidious.nerdvpn.de",
         "https://yt.chocolatemoo53.com",
@@ -98,9 +115,16 @@ class OnlineSearchRepository(
     private val cooldownUntil = ConcurrentHashMap<String, Long>()
     private val failureCount = ConcurrentHashMap<String, Int>()
     private val latencyMs = ConcurrentHashMap<String, Long>()
-    private val streamCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val streamCache = ConcurrentHashMap<String, Cached>()
+    private val flights = HashMap<String, Flight>()
+    private val distrustProxiesUntil = ConcurrentHashMap<String, Long>()
+    private val searchCache = ConcurrentHashMap<String, Pair<Long, List<SearchTrackCandidate>>>()
+
+    @Volatile
+    private var feedCache: Triple<String, Long, List<SearchTrackCandidate>>? = null
+
     private val searchGate = Semaphore(2)
-    private val resolveGate = Semaphore(1)
+    private val resolveGate = Semaphore(2)
 
     private val videoIdRegex = Regex("[a-zA-Z0-9_-]{11}")
     private val videoLinkRegex = Regex("(?:[?&]v=|youtu\\.be/|/shorts/|/embed/|/live/)([a-zA-Z0-9_-]{11})")
@@ -116,12 +140,18 @@ class OnlineSearchRepository(
     var lastDebugTrace: String = "Ожидание запроса"
         private set
 
+    /**
+     * Incremental search: [onPartial] fires each time a source answers.
+     * Local tracks first, then the catalog and Piped/Invidious; yt-dlp is used only
+     * when those are slow or return fewer than [ENOUGH_RESULTS] tracks.
+     */
     suspend fun searchAllWithStatus(
         query: String,
         localTracks: List<TrackEntity>,
         skipUnder60: Boolean,
         customFeedUrl: String = "",
-        soundcloudEnabled: Boolean = true
+        soundcloudEnabled: Boolean = true,
+        onPartial: (SearchBatchResult) -> Unit = {}
     ): SearchBatchResult = coroutineScope {
         val q = query.trim()
         val localMatches = localTracks.filter {
@@ -143,164 +173,232 @@ class OnlineSearchRepository(
         val trace = Collections.synchronizedList(mutableListOf<String>())
         val started = System.currentTimeMillis()
 
-        val customDeferred = async(Dispatchers.IO) {
-            if (customFeedUrl.isBlank()) {
-                emptyList<SearchTrackCandidate>()
-            } else {
-                withTimeoutOrNull(8_000L) { searchCustomFeed(customFeedUrl.trim(), q, errors) }
-                    ?: run {
-                        errors += "CUSTOM: timeout"
-                        emptyList<SearchTrackCandidate>()
-                    }
-            }
-        }
-        val ytDeferred = async(Dispatchers.IO) { searchYouTube(q, errors, trace) }
-        val scDeferred = async(Dispatchers.IO) {
-            if (soundcloudEnabled) searchSoundCloud(q, errors, trace) else emptyList()
-        }
+        val lock = Any()
+        var custom = emptyList<SearchTrackCandidate>()
+        var yt = emptyList<SearchTrackCandidate>()
+        var sc = emptyList<SearchTrackCandidate>()
+        var proxyCount = 0
 
-        val custom = customDeferred.await()
-        val yt = ytDeferred.await()
-        val sc = if (yt.isEmpty() && custom.isEmpty()) {
-            scDeferred.await()
-        } else {
-            withTimeoutOrNull((8_000L - (System.currentTimeMillis() - started)).coerceAtLeast(500L)) {
-                scDeferred.await()
-            } ?: run {
-                scDeferred.cancel()
-                trace += "yt-dlp SC: не дождались, отдаём готовое"
-                emptyList()
-            }
-        }
-
-        if (soundcloudEnabled && sc.isEmpty()) errors += "SC: ничего не найдено"
-
-        val combined = (localMatches + custom + yt + sc)
-            .filter { it.isFullStream && !it.streamUrl.isNullOrBlank() }
-            .filter { !skipUnder60 || it.durationMs == 0L || it.durationMs >= 60_000L }
-
-        val dedup = deduplicateBest(combined)
-        val active = buildList {
-            if (yt.isNotEmpty()) add("YT")
-            if (sc.isNotEmpty()) add("SC")
-            if (custom.isNotEmpty()) add("CUSTOM")
-            if (localMatches.isNotEmpty()) add("LOCAL")
-        }
-        val errorText = errors.toList().distinct()
-
-        publishTrace(
-            "q=\"$q\" found=${dedup.size} (YT=${yt.size}, SC=${sc.size}, CUSTOM=${custom.size}, LOCAL=${localMatches.size}) ${System.currentTimeMillis() - started}ms",
-            trace + errorText.map { "ERR $it" }
-        )
-
-        SearchBatchResult(
-            tracks = dedup,
-            status = SourceStatusReport(
-                activeSources = active,
-                lastError = if (dedup.isEmpty()) errorText.joinToString(" • ").ifBlank { "Ничего не найдено" } else ""
+        fun snapshot(finished: Boolean): SearchBatchResult = synchronized(lock) {
+            val tracks = deduplicateBest(
+                (localMatches + custom + yt + sc)
+                    .filter { !skipUnder60 || it.durationMs == 0L || it.durationMs >= 60_000L }
             )
+            val active = buildList {
+                if (yt.isNotEmpty()) add("YT")
+                if (sc.isNotEmpty()) add("SC")
+                if (custom.isNotEmpty()) add("CUSTOM")
+                if (localMatches.isNotEmpty()) add("LOCAL")
+            }
+            val error = if (finished && tracks.isEmpty()) {
+                errors.toList().distinct().joinToString(" • ").ifBlank { "Ничего не найдено" }
+            } else {
+                ""
+            }
+            SearchBatchResult(tracks, SourceStatusReport(activeSources = active, lastError = error))
+        }
+
+        fun emit() = onPartial(snapshot(false))
+
+        if (localMatches.isNotEmpty()) emit()
+
+        val customJob = launch {
+            if (customFeedUrl.isBlank()) return@launch
+            val found = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(8_000L) { searchCustomFeed(customFeedUrl.trim(), q, errors) }
+            }
+            if (found == null) errors += "CUSTOM: timeout"
+            synchronized(lock) { custom = found.orEmpty() }
+            emit()
+        }
+
+        var ytDlpJob: Job? = null
+        val proxyJob = launch {
+            val found = withContext(Dispatchers.IO) { searchViaProxies(q, trace) }
+            if (found.isEmpty()) return@launch
+            synchronized(lock) {
+                proxyCount = found.size
+                yt = (found + yt).distinctBy { it.streamUrl }
+            }
+            emit()
+            if (found.size >= ENOUGH_RESULTS) ytDlpJob?.cancel()
+        }
+
+        ytDlpJob = launch {
+            // Head start for the proxies; if they are slow or dead, yt-dlp joins in.
+            withTimeoutOrNull(PROXY_HEAD_START_MS) { proxyJob.join() }
+            if (synchronized(lock) { proxyCount } >= ENOUGH_RESULTS) return@launch
+            val found = withContext(Dispatchers.IO) { searchYouTubeViaYtDlp(q, trace) }
+            synchronized(lock) { yt = (yt + found).distinctBy { it.streamUrl } }
+            emit()
+            // Enough to show: stop waiting for instances that are still silent.
+            if (found.size >= ENOUGH_RESULTS) proxyJob.cancel()
+        }
+
+        var soundCloudJob: Job? = null
+        if (soundcloudEnabled) {
+            soundCloudJob = launch {
+                freshSearch("s:${q.lowercase()}")?.let {
+                    synchronized(lock) { sc = it }
+                    emit()
+                    return@launch
+                }
+                withTimeoutOrNull(PROXY_HEAD_START_MS) {
+                    proxyJob.join()
+                    customJob.join()
+                }
+                if (synchronized(lock) { proxyCount + custom.size } >= ENOUGH_RESULTS) return@launch
+                val found = withContext(Dispatchers.IO) { searchSoundCloud(q, errors, trace) }
+                synchronized(lock) { sc = found }
+                emit()
+            }
+        }
+
+        customJob.join()
+        proxyJob.join()
+        ytDlpJob?.join()
+        soundCloudJob?.join()
+
+        val result = snapshot(true)
+        publishTrace(
+            "q=\"$q\" found=${result.tracks.size} (YT=${yt.size}, SC=${sc.size}, CUSTOM=${custom.size}, " +
+                "LOCAL=${localMatches.size}) ${System.currentTimeMillis() - started}ms",
+            trace + errors.toList().distinct().map { "ERR $it" }
         )
+        result
+    }
+
+    /** Ready stream URL from the single shared cache, or null. */
+    fun cachedStreamUrl(streamUrlOrMarker: String?, pageUrl: String?): String? {
+        val key = sourceKey(streamUrlOrMarker, pageUrl) ?: return null
+        return cached(key)?.url
+    }
+
+    /** Call when the player could not open a resolved URL: the next resolve skips the proxies. */
+    fun reportPlaybackFailure(streamUrlOrMarker: String?, pageUrl: String?) {
+        val key = sourceKey(streamUrlOrMarker, pageUrl) ?: return
+        streamCache.remove(key)?.stream?.endpointKey?.let { penalize(it, 403) }
+        distrustProxiesUntil[key] = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10)
     }
 
     suspend fun resolveFreshStreamUrl(
         streamUrlOrMarker: String?,
-        pageUrl: String?
-    ): String? = withContext(Dispatchers.IO) {
+        pageUrl: String?,
+        allowHls: Boolean = true
+    ): String? {
         val marker = streamUrlOrMarker.orEmpty().trim()
         val page = pageUrl.orEmpty().trim()
 
-        if (marker.startsWith("file://") || marker.startsWith("content://")) {
-            lastDebugTrace = "STREAM OK: local"
-            return@withContext marker
-        }
+        if (marker.startsWith("file://") || marker.startsWith("content://")) return marker
 
+        val key = sourceKey(marker, page)
+        val direct = isWeb(marker) && !isYouTubePage(marker) && !isSoundCloudPage(marker)
+        if (direct && (key == null || !isTemporary(marker))) return marker
+        if (key == null) {
+            lastDebugTrace = "STREAM FAIL: нет videoId и ссылки SoundCloud"
+            return null
+        }
+        cached(key)?.let { if (allowHls || !it.hls) return it.url }
+
+        // One resolve per track: the player and the prefetch share the same job.
+        val flightKey = if (allowHls) key else "$key|file"
+        val flight = synchronized(flights) {
+            val running = flights[flightKey]?.takeIf { !it.job.isCompleted }
+                ?: Flight(scope.async(start = CoroutineStart.LAZY) { resolveAndCache(key, allowHls) })
+                    .also { flights[flightKey] = it }
+            running.waiters++
+            running
+        }
+        try {
+            return flight.job.await()
+        } finally {
+            synchronized(flights) {
+                flight.waiters--
+                if (flight.waiters == 0 || flight.job.isCompleted) {
+                    if (!flight.job.isCompleted) flight.job.cancel()
+                    if (flights[flightKey] === flight) flights.remove(flightKey)
+                }
+            }
+        }
+    }
+
+    private fun sourceKey(streamUrlOrMarker: String?, pageUrl: String?): String? {
+        val marker = streamUrlOrMarker.orEmpty().trim()
+        val page = pageUrl.orEmpty().trim()
+        if (marker.startsWith("q:")) return marker
         val soundCloud = when {
             marker.startsWith("sc:") -> marker.removePrefix("sc:").trim()
             isSoundCloudPage(marker) -> marker
             isSoundCloudPage(page) -> page
             else -> ""
-        }.ifEmpty { null }
-        val videoId = if (soundCloud != null) null else extractVideoId(marker) ?: extractVideoId(page)
-
-        val direct = isWeb(marker) && !isYouTubePage(marker) && !isSoundCloudPage(marker)
-        val refreshable = soundCloud != null || videoId != null
-
-        if (direct && !(refreshable && isTemporary(marker))) {
-            lastDebugTrace = "STREAM OK: direct"
-            return@withContext marker
         }
-        if (!refreshable) {
-            lastDebugTrace = "STREAM FAIL: нет videoId и ссылки SoundCloud"
-            return@withContext null
-        }
+        if (soundCloud.isNotEmpty()) return "sc:$soundCloud"
+        val videoId = extractVideoId(marker) ?: extractVideoId(page) ?: return null
+        return "yt:$videoId"
+    }
 
-        val key = soundCloud?.let { "sc:$it" } ?: "yt:$videoId"
-        streamCache[key]?.let { (url, expiresAt) ->
-            if (url != marker && System.currentTimeMillis() < expiresAt && probe(url)) {
-                lastDebugTrace = "STREAM OK: cache ($key)"
-                return@withContext url
-            }
+    private fun cached(key: String): Stream? {
+        val entry = streamCache[key] ?: return null
+        if (System.currentTimeMillis() >= entry.expiresAt) {
             streamCache.remove(key)
+            return null
         }
+        return entry.stream
+    }
 
+    private suspend fun resolveAndCache(key: String, allowHls: Boolean): String? {
         val trace = Collections.synchronizedList(mutableListOf<String>())
         val started = System.currentTimeMillis()
-        val stream = withTimeoutOrNull(32_000L) {
-            if (soundCloud != null) {
-                resolveViaYtDlp(soundCloud, "SC", listOf(null), trace)
+        val distrust = (distrustProxiesUntil[key] ?: 0L) > started
+        val stream = withTimeoutOrNull(30_000L) {
+            if (key.startsWith("q:")) {
+                // Recommended by name: find and extract in one yt-dlp call.
+                val query = "ytsearch1:${key.removePrefix("q:")} audio"
+                resolveViaYtDlp(query, "YT", listOf(null), allowHls, trace)
+            } else if (key.startsWith("sc:")) {
+                resolveViaYtDlp(key.removePrefix("sc:"), "SC", listOf(null), allowHls, trace)
             } else {
-                resolveYouTube(videoId.orEmpty(), trace)
+                resolveYouTube(key.removePrefix("yt:"), !distrust, allowHls, trace)
             }
         }
         val took = System.currentTimeMillis() - started
-
-        if (stream != null) {
-            if (streamCache.size > 200) streamCache.clear()
-            streamCache[key] = stream.url to expiryOf(stream.url)
-            publishTrace("STREAM OK: ${stream.label} ($key) ${took}ms", trace)
-            return@withContext stream.url
+        if (stream == null) {
+            publishTrace("STREAM FAIL: $key ${took}ms", trace)
+            return null
         }
-        if (direct && probe(marker)) {
-            publishTrace("STREAM OK: прежняя ссылка ещё жива ($key) ${took}ms", trace)
-            return@withContext marker
-        }
-        publishTrace("STREAM FAIL: $key ${took}ms", trace)
-        null
+        if (streamCache.size > 200) streamCache.clear()
+        streamCache[key] = Cached(stream, expiryOf(stream.url))
+        publishTrace("STREAM OK: ${stream.label} ($key) ${took}ms", trace)
+        return stream.url
     }
 
     private fun publishTrace(head: String, lines: List<String>) {
         lastDebugTrace = (listOf(head) + lines.toList().takeLast(16)).joinToString("\n")
     }
 
-    private suspend fun <T : Any> race(
-        count: Int,
-        staggerMs: Long,
-        attempt: suspend (Int) -> T?
-    ): T? = coroutineScope {
+    /** First non-null answer wins. Losers are cancelled without waiting for them. */
+    private suspend fun <T : Any> firstOf(attempts: List<suspend () -> T?>): T? {
         val results = Channel<T?>(Channel.UNLIMITED)
-        val jobs = List(count) { index ->
-            launch {
+        val jobs = attempts.map { attempt ->
+            scope.launch {
                 var value: T? = null
                 try {
-                    delay(index * staggerMs)
-                    value = attempt(index)
-                } catch (e: CancellationException) {
-                    throw e
+                    value = attempt()
                 } catch (_: Exception) {
-                    value = null
+                } finally {
+                    results.trySend(value)
                 }
-                results.send(value)
             }
         }
-        var winner: T? = null
-        var remaining = count
-        while (winner == null && remaining > 0) {
-            winner = results.receive()
-            remaining--
+        try {
+            repeat(attempts.size) {
+                val value = results.receive()
+                if (value != null) return value
+            }
+            return null
+        } finally {
+            jobs.forEach { it.cancel() }
         }
-        jobs.forEach { it.cancel() }
-        results.cancel()
-        winner
     }
 
     private suspend fun <T> await(
@@ -344,30 +442,13 @@ class OnlineSearchRepository(
         )
     }
 
-    private suspend fun probe(url: String): Boolean {
-        val request = buildRequest(url)?.header("Range", "bytes=0-1")?.build() ?: return false
-        return withTimeoutOrNull(5_000L) {
-            await(
-                apiClient,
-                request,
-                failure = { false },
-                success = {
-                    val type = it.header("Content-Type").orEmpty().lowercase()
-                    (it.isSuccessful || it.code == 206) &&
-                        !type.startsWith("text/html") &&
-                        !type.startsWith("application/json") &&
-                        !type.startsWith("application/vnd.yt-ump")
-                }
-            )
-        } ?: false
-    }
-
-    private fun refreshPipedInstances() {
+    /** Warms up the Piped list; safe to call often. */
+    fun refreshPipedInstances() {
         val now = System.currentTimeMillis()
         if (now < nextDiscoveryAt) return
         nextDiscoveryAt = now + TimeUnit.MINUTES.toMillis(10)
         val request = buildRequest(instanceListUrl)?.build() ?: return
-        apiClient.newCall(request).enqueue(object : Callback {
+        client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = Unit
 
             override fun onResponse(call: Call, response: Response) {
@@ -405,8 +486,7 @@ class OnlineSearchRepository(
 
     private fun penalize(key: String, code: Int) {
         if (code == 400 || code == 404) return
-        val count = ((failureCount[key] ?: 0) + 1).coerceAtMost(5)
-        failureCount[key] = count
+        val count = failureCount.merge(key, 1) { a, b -> (a + b).coerceAtMost(5) } ?: 1
         val step = if (code == 403 || code == 429) TimeUnit.MINUTES.toMillis(5) else TimeUnit.SECONDS.toMillis(45)
         val pause = (step * (1L shl (count - 1))).coerceAtMost(TimeUnit.MINUTES.toMillis(30))
         cooldownUntil[key] = System.currentTimeMillis() + pause
@@ -421,7 +501,14 @@ class OnlineSearchRepository(
     ): T? {
         val key = "$kind|${endpoint.base}"
         val started = System.currentTimeMillis()
-        val reply = fetch(url)
+        val reply = try {
+            fetch(url)
+        } catch (e: CancellationException) {
+            // Lost the race while slow: rank it lower next time.
+            val waited = System.currentTimeMillis() - started
+            if (waited > 1_500L) latencyMs[key] = waited + 1_000L
+            throw e
+        }
         val took = System.currentTimeMillis() - started
         val body = reply.body?.trimStart()
         if (body != null && (body.startsWith("{") || body.startsWith("["))) {
@@ -443,39 +530,51 @@ class OnlineSearchRepository(
         return null
     }
 
-    private suspend fun searchYouTube(
+    private suspend fun searchViaProxies(
         query: String,
-        errors: MutableList<String>,
         trace: MutableList<String>
     ): List<SearchTrackCandidate> {
+        val key = query.lowercase()
+        // Anything already found for this query answers without touching the network.
+        (freshSearch("p:$key") ?: freshSearch("y:$key"))?.let { return it }
         refreshPipedInstances()
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val endpoints = rank("search")
-        val found = withTimeoutOrNull(17_000L) {
-            race(endpoints.size + 1, 120L) { index ->
-                val endpoint = endpoints.getOrNull(index)
-                if (endpoint == null) {
-                    delay(1_500L)
-                    searchYouTubeViaYtDlp(query, trace).ifEmpty { null }
-                } else {
-                    val url = if (endpoint.piped) {
-                        "${endpoint.base}/search?q=$encoded&filter=music_songs"
-                    } else {
-                        "${endpoint.base}/api/v1/search?q=$encoded&type=video"
-                    }
-                    requestEndpoint("search", endpoint, url, trace) { body ->
-                        val tracks = if (endpoint.piped) {
-                            parsePipedSearch(body)
+        val found = withTimeoutOrNull(7_500L) {
+            var result: List<SearchTrackCandidate>? = null
+            // Two waves of three fastest instances.
+            for (wave in rank("search").take(6).chunked(3)) {
+                result = firstOf(wave.map { endpoint ->
+                    suspend {
+                        val url = if (endpoint.piped) {
+                            "${endpoint.base}/search?q=$encoded&filter=music_songs"
                         } else {
-                            parseInvidiousSearch(body, endpoint.base)
+                            "${endpoint.base}/api/v1/search?q=$encoded&type=video"
                         }
-                        tracks.ifEmpty { null }
+                        requestEndpoint("search", endpoint, url, trace) { body ->
+                            val tracks = if (endpoint.piped) {
+                                parsePipedSearch(body)
+                            } else {
+                                parseInvidiousSearch(body, endpoint.base)
+                            }
+                            tracks.ifEmpty { null }
+                        }
                     }
-                }
+                })
+                if (result != null) break
             }
-        }
-        if (found == null) errors += "YT: Piped, Invidious и yt-dlp не дали результата"
-        return found.orEmpty()
+            result
+        }.orEmpty()
+        rememberSearch("p:$key", found)
+        return found
+    }
+
+    private fun freshSearch(key: String): List<SearchTrackCandidate>? =
+        searchCache[key]?.takeIf { System.currentTimeMillis() - it.first < TimeUnit.MINUTES.toMillis(5) }?.second
+
+    private fun rememberSearch(key: String, tracks: List<SearchTrackCandidate>) {
+        if (tracks.isEmpty()) return
+        if (searchCache.size > 60) searchCache.clear()
+        searchCache[key] = System.currentTimeMillis() to tracks
     }
 
     private fun ytDlpRequest(target: String): YoutubeDLRequest {
@@ -498,12 +597,16 @@ class OnlineSearchRepository(
         request: YoutubeDLRequest,
         trace: MutableList<String>
     ): String? = gate.withPermit {
+        if (!awaitYtDlp()) {
+            trace += "$label: yt-dlp не инициализирован"
+            return@withPermit null
+        }
         try {
             val out = withTimeoutOrNull(timeoutMs) {
                 runInterruptible(Dispatchers.IO) { YoutubeDL.getInstance().execute(request).out }
             }
             if (out == null) trace += "$label: timeout ${timeoutMs / 1000}s"
-            return out
+            out
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -522,6 +625,8 @@ class OnlineSearchRepository(
         query: String,
         trace: MutableList<String>
     ): List<SearchTrackCandidate> {
+        val key = "y:" + query.lowercase()
+        freshSearch(key)?.let { return it }
         val request = ytDlpRequest("ytsearch10:$query")
         request.addOption("--dump-json")
         request.addOption("--flat-playlist")
@@ -541,7 +646,30 @@ class OnlineSearchRepository(
             )
         }
         trace += "yt-dlp YT: ${tracks.size}"
+        rememberSearch(key, tracks)
         return tracks
+    }
+
+    /** YouTube's own recommendations for one video. */
+    suspend fun youtubeMix(videoId: String): List<SearchTrackCandidate> {
+        val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId&list=RD$videoId")
+        request.addOption("--yes-playlist")
+        request.addOption("--flat-playlist")
+        request.addOption("--dump-json")
+        request.addOption("--playlist-end", "25")
+        request.addOption("--ignore-errors")
+        val out = runYtDlp(searchGate, "yt-dlp mix", 12_000L, request, mutableListOf()) ?: return emptyList()
+        return jsonLines(out).mapNotNull { item ->
+            val id = item.text("id")
+            if (id == videoId || !videoIdRegex.matches(id)) return@mapNotNull null
+            youtubeCandidate(
+                id,
+                item.text("title"),
+                item.text("uploader").ifEmpty { item.text("channel") },
+                item.optLong("duration", 0L),
+                thumbnailOf(item)
+            )
+        }
     }
 
     private suspend fun searchSoundCloud(
@@ -549,6 +677,8 @@ class OnlineSearchRepository(
         errors: MutableList<String>,
         trace: MutableList<String>
     ): List<SearchTrackCandidate> {
+        val key = "s:" + query.lowercase()
+        freshSearch(key)?.let { return it }
         val request = ytDlpRequest("scsearch10:$query")
         request.addOption("--dump-json")
         request.addOption("--flat-playlist")
@@ -576,6 +706,7 @@ class OnlineSearchRepository(
         }
         if (tracks.isEmpty()) errors += "SC: ничего не найдено"
         trace += "yt-dlp SC: ${tracks.size}"
+        rememberSearch(key, tracks)
         return tracks
     }
 
@@ -635,23 +766,36 @@ class OnlineSearchRepository(
         return item.text("thumbnail").ifEmpty { best?.text("url").orEmpty() }.ifEmpty { null }
     }
 
-    private suspend fun resolveYouTube(videoId: String, trace: MutableList<String>): Stream? {
+    private suspend fun resolveYouTube(
+        videoId: String,
+        useProxies: Boolean,
+        allowHls: Boolean,
+        trace: MutableList<String>
+    ): Stream? {
+        val target = "https://www.youtube.com/watch?v=$videoId"
+        if (!useProxies) {
+            // The previous URL did not play: ask yt-dlp with other clients first.
+            return resolveViaYtDlp(target, "YT", listOf("android,web_embedded,mweb", null), allowHls, trace)
+        }
         refreshPipedInstances()
-        val endpoints = rank("streams")
-        return race(endpoints.size + 1, 150L) { index ->
-            val endpoint = endpoints.getOrNull(index)
-            if (endpoint == null) {
-                delay(800L)
-                resolveViaYtDlp(
-                    "https://www.youtube.com/watch?v=$videoId",
-                    "YT",
-                    listOf(null, "android,android_vr,web_embedded,mweb"),
-                    trace
-                )
-            } else {
-                resolveViaProxy(endpoint, videoId, trace)
+        val proxiesDone = CompletableDeferred<Unit>()
+        val proxies: suspend () -> Stream? = {
+            try {
+                var result: Stream? = null
+                for (wave in rank("streams").take(6).chunked(3)) {
+                    result = firstOf(wave.map { endpoint -> suspend { resolveViaProxy(endpoint, videoId, trace) } })
+                    if (result != null) break
+                }
+                result
+            } finally {
+                proxiesDone.complete(Unit)
             }
         }
+        val ytDlp: suspend () -> Stream? = {
+            withTimeoutOrNull(500L) { proxiesDone.await() }
+            resolveViaYtDlp(target, "YT", listOf(null, "android,web_embedded,mweb"), allowHls, trace)
+        }
+        return firstOf(listOf(proxies, ytDlp))
     }
 
     private suspend fun resolveViaProxy(
@@ -664,22 +808,19 @@ class OnlineSearchRepository(
         } else {
             "${endpoint.base}/api/v1/videos/$videoId?local=true"
         }
-        val streams = requestEndpoint("streams", endpoint, url, trace) { body ->
+        // No probe request: the player tries the URL at once and reports failures.
+        val best = requestEndpoint("streams", endpoint, url, trace) { body ->
             val parsed = if (endpoint.piped) parsePipedStreams(body) else parseInvidiousStreams(body, endpoint.base)
-            parsed.sortedByDescending { it.score }.ifEmpty { null }
+            parsed.maxByOrNull { it.score }
         } ?: return null
-        val playable = streams.take(2).firstOrNull { probe(it.url) }
-        if (playable == null) {
-            trace += "${endpoint.label}: ссылка не открылась"
-            return null
-        }
-        return playable.copy(label = "${endpoint.label} ${playable.label}")
+        return best.copy(label = "${endpoint.label} ${best.label}", endpointKey = "streams|${endpoint.base}")
     }
 
     private suspend fun resolveViaYtDlp(
         target: String,
         source: String,
         playerClients: List<String?>,
+        allowHls: Boolean,
         trace: MutableList<String>
     ): Stream? {
         var playlist: Stream? = null
@@ -694,15 +835,17 @@ class OnlineSearchRepository(
             val out = runYtDlp(resolveGate, tag, 18_000L, request, trace) ?: continue
             val streams = parseYtDlpStreams(out).sortedByDescending { it.score }
             if (playlist == null) playlist = streams.firstOrNull { it.hls }
-            val playable = streams.filter { !it.hls }.take(3).firstOrNull { probe(it.url) }
-            if (playable != null) return playable.copy(label = "$tag ${playable.label}")
-            trace += "$tag: прямой рабочей ссылки нет (форматов ${streams.size})"
+            val direct = streams.firstOrNull { !it.hls }
+            if (direct != null) return direct.copy(label = "$tag ${direct.label}")
+            trace += "$tag: прямой ссылки нет (форматов ${streams.size})"
+            if (allowHls && playlist != null) break
         }
-        return playlist?.takeIf { probe(it.url) }?.let { it.copy(label = "yt-dlp $source ${it.label}") }
+        return playlist?.takeIf { allowHls }?.let { it.copy(label = "yt-dlp $source ${it.label}") }
     }
 
     private fun parseYtDlpStreams(raw: String): List<Stream> = runCatching {
-        val root = jsonLines(raw).first()
+        val first = jsonLines(raw).first()
+        val root = first.optJSONArray("entries")?.objects()?.firstOrNull() ?: first
         val formats = root.optJSONArray("formats")?.objects() ?: listOf(root)
         formats.mapNotNull { format ->
             val url = format.text("url")
@@ -815,8 +958,8 @@ class OnlineSearchRepository(
     private fun expiryOf(url: String): Long {
         val now = System.currentTimeMillis()
         val declared = expireRegex.find(url)?.groupValues?.get(1)?.toLongOrNull()
-            ?: return now + TimeUnit.MINUTES.toMillis(5)
-        return minOf(declared * 1000L - 60_000L, now + TimeUnit.MINUTES.toMillis(20))
+            ?: return now + TimeUnit.MINUTES.toMillis(20)
+        return minOf(declared * 1000L - 60_000L, now + TimeUnit.MINUTES.toMillis(25))
     }
 
     private fun extractVideoId(input: String): String? {
@@ -832,6 +975,13 @@ class OnlineSearchRepository(
         query: String,
         errors: MutableList<String>
     ): List<SearchTrackCandidate> {
+        fun matching(items: List<SearchTrackCandidate>) =
+            items.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
+        feedCache?.let { (url, at, items) ->
+            if (url == feedUrl && System.currentTimeMillis() - at < TimeUnit.MINUTES.toMillis(5)) {
+                return matching(items)
+            }
+        }
         val reply = fetch(feedUrl, client)
         val raw = reply.body?.trim()
         if (raw == null) {
@@ -848,7 +998,8 @@ class OnlineSearchRepository(
                 raw.startsWith("{") -> parseJsonTracks(JSONObject(raw).optJSONArray("tracks") ?: JSONArray())
                 else -> parseM3uTracks(raw, feedUrl)
             }
-            items.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
+            feedCache = Triple(feedUrl, System.currentTimeMillis(), items)
+            matching(items)
         }.getOrElse {
             errors += "CUSTOM: ${describe(it)}"
             emptyList()
@@ -938,7 +1089,7 @@ class OnlineSearchRepository(
         genre = genre,
         durationMs = durationMs,
         source = if (isDownloaded) "OFFLINE" else source,
-        streamUrl = localFilePath?.let { "file://$it" } ?: streamUrl,
+        streamUrl = localFilePath?.let { "file://$it" } ?: streamUrl ?: uri,
         pageUrl = pageUrl,
         artworkUrl = artworkUrl,
         bitrateKbps = if (isDownloaded || source == "LOCAL") 320 else bitrateKbps,
@@ -978,5 +1129,10 @@ class OnlineSearchRepository(
         val cleanArtist = clean(artist.removeSuffix(" - Topic"))
         val cleanTitle = clean(title).removePrefix("$cleanArtist ").ifEmpty { title.lowercase().trim() }
         return "$cleanArtist|$cleanTitle|$version"
+    }
+
+    private companion object {
+        const val ENOUGH_RESULTS = 5
+        const val PROXY_HEAD_START_MS = 700L
     }
 }
