@@ -7,12 +7,11 @@ import org.json.JSONObject
 class KluchPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("kluch_prefs", Context.MODE_PRIVATE)
 
-        var theme: KluchThemeId
+    var theme: KluchThemeId
         get() = runCatching {
             KluchThemeId.valueOf(prefs.getString("theme", KluchThemeId.CLASSIC.name).orEmpty())
         }.getOrDefault(KluchThemeId.CLASSIC)
         set(value) = prefs.edit().putString("theme", value.name).apply()
-
 
     var snowEnabled: Boolean
         get() = prefs.getBoolean("snow_enabled", true)
@@ -21,6 +20,10 @@ class KluchPrefs(context: Context) {
     var nightCalmMode: Boolean
         get() = prefs.getBoolean("night_calm_mode", false)
         set(value) = prefs.edit().putBoolean("night_calm_mode", value).apply()
+
+    var soundcloudEnabled: Boolean
+        get() = prefs.getBoolean("soundcloud_enabled", true)
+        set(value) = prefs.edit().putBoolean("soundcloud_enabled", value).apply()
 
     var skipUnder60Sec: Boolean
         get() = prefs.getBoolean("skip_under_60_sec", true)
