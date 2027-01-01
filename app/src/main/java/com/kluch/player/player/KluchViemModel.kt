@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,18 +16,25 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.MoreExecutors
+import com.google.common.util.concurrent.ListenableFuture
 import com.kluch.player.KluchApp
 import com.kluch.player.data.KluchThemeId
-import com.kluch.player.data.OnlineSearchRepository
 import com.kluch.player.data.SearchTrackCandidate
 import com.kluch.player.data.SourceStatusReport
 import com.kluch.player.data.TrackEntity
+import com.kluch.player.data.WaveRecommender
 import com.kluch.player.data.WavePreset
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -40,6 +48,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.Calendar
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -55,15 +64,15 @@ enum class SleepTimerMode(val label: String) {
 class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as KluchApp
     private val dao = app.database.tracks()
-    private val searchRepo = OnlineSearchRepository()
+    private val searchRepo = app.searchRepo
+    private val recommender = WaveRecommender(searchRepo)
+    private var waveActive = false
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
     val prefs = app.prefs
-
-    private data class CachedUrl(val url: String, val cachedAtMs: Long)
 
     val allTracks: StateFlow<List<TrackEntity>> = dao.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -77,7 +86,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private val _nightCalmMode = MutableStateFlow(prefs.nightCalmMode)
     val nightCalmMode = _nightCalmMode.asStateFlow()
 
-    private val _soundcloudEnabled = MutableStateFlow(true)
+    private val _soundcloudEnabled = MutableStateFlow(prefs.soundcloudEnabled)
     val soundcloudEnabled = _soundcloudEnabled.asStateFlow()
 
     private val _wavePresets = MutableStateFlow(prefs.getWavePresets())
@@ -125,25 +134,29 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     private val _sleepTimerRemainingMs = MutableStateFlow(0L)
     val sleepTimerRemainingMs = _sleepTimerRemainingMs.asStateFlow()
 
-    @Volatile
     private var controller: MediaController? = null
-    private var pendingPlayAction: (() -> Unit)? = null
-
-    @Volatile
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private val pendingActions = mutableListOf<(MediaController) -> Unit>()
     private var ignorePositionUntilMs: Long = 0L
 
     private var searchJob: Job? = null
     private var waveJob: Job? = null
     private var sleepTimerJob: Job? = null
-    private var prefetchJob: Job? = null
-    private var sessionStartMs: Long = 0L
-    private var retryCountForCurrent = 0
+    private var queueJob: Job? = null
+    private var trackJob: Job? = null
+    private var playJob: Job? = null
+    private var searchGeneration = 0
+
+    // Listening session of the current track.
+    private var activeId: Long? = null
+    private var sessionTrack: TrackEntity? = null
+    private var listenedMs = 0L
+    private var playingSinceMs = 0L
+
     private val genreSkipStreaks = mutableMapOf<String, Int>()
     private val suppressedGenres = mutableSetOf<String>()
     private val lastPlayedMap = ConcurrentHashMap<Long, Long>()
-    private val resolvedUrlCache = ConcurrentHashMap<Long, CachedUrl>()
-
-    private val urlCacheTtlMs = TimeUnit.MINUTES.toMillis(25)
+    private val downloading: MutableSet<Long> = Collections.newSetFromMap(ConcurrentHashMap<Long, Boolean>())
 
     private data class TasteProfile(
         val topArtists: List<String>,
@@ -153,16 +166,11 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     init {
         connectController()
         viewModelScope.launch {
-            while (true) {
-                _isOnline.value = checkOnline()
-                controller?.let { c ->
-                    _isPlaying.value = c.isPlaying
-                    if (System.currentTimeMillis() >= ignorePositionUntilMs) {
-                        _positionMs.value = c.currentPosition.coerceAtLeast(0L)
-                    }
-                    _durationMs.value = c.duration.coerceAtLeast(0L)
-                }
-                delay(1000)
+            var tick = 0
+            while (isActive) {
+                if (tick++ % 4 == 0) _isOnline.value = checkOnline()
+                controller?.let { refreshPlayerState(it) }
+                delay(500)
             }
         }
     }
@@ -179,6 +187,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleSoundCloud(enabled: Boolean) {
+        prefs.soundcloudEnabled = enabled
         _soundcloudEnabled.value = enabled
         _playerNotice.value = if (enabled) "SoundCloud включён" else "SoundCloud выключен"
     }
@@ -243,121 +252,138 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun getCachedUrl(trackId: Long): String? {
-        val entry = resolvedUrlCache[trackId] ?: return null
-        if (System.currentTimeMillis() - entry.cachedAtMs > urlCacheTtlMs) {
-            resolvedUrlCache.remove(trackId)
-            return null
-        }
-        return entry.url
-    }
-
-    private fun putCachedUrl(trackId: Long, url: String) {
-        resolvedUrlCache[trackId] = CachedUrl(url, System.currentTimeMillis())
-    }
-
     private fun runWithController(action: (MediaController) -> Unit) {
         val existing = controller
         if (existing != null) {
             action(existing)
         } else {
-            pendingPlayAction = { controller?.let(action) }
+            pendingActions.add(action)
             connectController()
         }
     }
 
     private fun connectController() {
-        if (controller != null) return
+        if (controllerFuture != null) return
         val token = SessionToken(app, ComponentName(app, KluchPlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
+        controllerFuture = future
         future.addListener({
-            val mc = runCatching { future.get() }.getOrNull() ?: return@addListener
-            mc.addListener(object : Player.Listener {
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    val prev = _currentTrack.value
-                    if (prev != null) {
-                        val listened = System.currentTimeMillis() - sessionStartMs
-                        commitListenScore(prev, listened)
-                    }
-                    if (_sleepTimerMode.value == SleepTimerMode.END_OF_TRACK &&
-                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
-                    ) {
-                        mc.pause()
-                        _sleepTimerMode.value = SleepTimerMode.OFF
-                        _playerNotice.value = "Таймер сна: трек завершён"
-                        return
-                    }
-                    retryCountForCurrent = 0
-                    ignorePositionUntilMs = 0L
-                    _positionMs.value = 0L
-                    sessionStartMs = System.currentTimeMillis()
-                    val nextId = mediaItem?.mediaId?.toLongOrNull()
-                    if (nextId != null) {
-                        viewModelScope.launch {
-                            val next = dao.findById(nextId) ?: return@launch
-                            lastPlayedMap[next.internalId] = System.currentTimeMillis()
-                            _currentTrack.value = next
-                            syncUpcomingQueue()
-
-                            if (next.needsStreamResolve() && next.streamUrl?.startsWith("http") != true) {
-                                val fresh = getCachedUrl(next.internalId)
-                                    ?: searchRepo.resolveFreshStreamUrl(next.streamUrl, next.pageUrl)
-                                if (!fresh.isNullOrBlank()) {
-                                    putCachedUrl(next.internalId, fresh)
-                                    dao.updateStreamUrl(next.internalId, fresh)
-                                    val updated = next.copy(streamUrl = fresh)
-                                    if (_currentTrack.value?.internalId == updated.internalId) {
-                                        _currentTrack.value = updated
-                                        val idx = mc.currentMediaItemIndex.coerceAtLeast(0)
-                                        mc.replaceMediaItem(idx, updated.toMediaItem())
-                                        mc.prepare()
-                                        mc.play()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    val current = _currentTrack.value
-                    viewModelScope.launch {
-                        if (current != null && retryCountForCurrent < 2 && current.localFilePath == null) {
-                            retryCountForCurrent += 1
-                            resolvedUrlCache.remove(current.internalId)
-                            val fresh = searchRepo.resolveFreshStreamUrl(current.streamUrl, current.pageUrl)
-                            if (!fresh.isNullOrBlank() && fresh != current.streamUrl) {
-                                putCachedUrl(current.internalId, fresh)
-                                dao.updateStreamUrl(current.internalId, fresh)
-                                val updated = current.copy(streamUrl = fresh)
-                                if (_currentTrack.value?.internalId == updated.internalId) {
-                                    _currentTrack.value = updated
-                                    val idx = mc.currentMediaItemIndex.coerceAtLeast(0)
-                                    mc.replaceMediaItem(idx, updated.toMediaItem())
-                                    mc.prepare()
-                                    mc.play()
-                                }
-                                return@launch
-                            }
-                        }
-                        _playerNotice.value = "Поток недоступен, переключаю..."
-                        nextTrack()
-                    }
-                }
-            })
+            val mc = runCatching { future.get() }.getOrNull()
+            if (mc == null) {
+                controllerFuture = null
+                pendingActions.clear()
+                return@addListener
+            }
+            mc.addListener(playerListener)
             controller = mc
-            val queued = pendingPlayAction
-            pendingPlayAction = null
-            queued?.invoke()
-        }, MoreExecutors.directExecutor())
+            // The service may already be playing (the screen was recreated).
+            if (activeId == null && mc.currentMediaItem != null) {
+                onCurrentItemChanged(mc.currentMediaItem?.mediaId)
+                syncUpcomingQueue()
+                refreshPlayerState(mc)
+            }
+            val queued = pendingActions.toList()
+            pendingActions.clear()
+            queued.forEach { it(mc) }
+        }, ContextCompat.getMainExecutor(app))
     }
 
+    private val playerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (_sleepTimerMode.value == SleepTimerMode.END_OF_TRACK &&
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+            ) {
+                controller?.pause()
+                _sleepTimerMode.value = SleepTimerMode.OFF
+                _playerNotice.value = "Таймер сна: трек завершён"
+            }
+            onCurrentItemChanged(mediaItem?.mediaId)
+            syncUpcomingQueue()
+            extendWave()
+        }
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            syncUpcomingQueue()
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val now = System.currentTimeMillis()
+            if (isPlaying) {
+                playingSinceMs = now
+            } else if (playingSinceMs > 0L) {
+                listenedMs += now - playingSinceMs
+                playingSinceMs = 0L
+            }
+        }
+
+        override fun onEvents(player: Player, events: Player.Events) {
+            refreshPlayerState(player)
+        }
+
+        // The service does the recovery; the screen only reports it.
+        override fun onPlayerError(error: PlaybackException) {
+            _playerNotice.value = "Поток не открылся, пробую другой источник…"
+        }
+    }
+
+    private fun refreshPlayerState(player: Player) {
+        _isPlaying.value = player.playWhenReady &&
+            (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+        if (System.currentTimeMillis() >= ignorePositionUntilMs) {
+            _positionMs.value = player.currentPosition.coerceAtLeast(0L)
+        }
+        _durationMs.value = player.duration.coerceAtLeast(0L)
+    }
+
+    private fun finishSession() {
+        val track = sessionTrack
+        val now = System.currentTimeMillis()
+        if (playingSinceMs > 0L) {
+            listenedMs += now - playingSinceMs
+            playingSinceMs = now
+        }
+        if (track != null) commitListenScore(track, listenedMs)
+        sessionTrack = null
+        listenedMs = 0L
+    }
+
+    private fun switchTo(track: TrackEntity) {
+        trackJob?.cancel()
+        finishSession()
+        activeId = track.internalId
+        sessionTrack = track
+        lastPlayedMap[track.internalId] = System.currentTimeMillis()
+        _currentTrack.value = track
+        ignorePositionUntilMs = 0L
+        _positionMs.value = 0L
+        _durationMs.value = 0L
+    }
+
+    private fun onCurrentItemChanged(mediaId: String?) {
+        val id = mediaId?.toLongOrNull() ?: return
+        if (id == activeId) return
+        trackJob?.cancel()
+        finishSession()
+        activeId = id
+        ignorePositionUntilMs = 0L
+        _positionMs.value = 0L
+        trackJob = viewModelScope.launch {
+            val track = dao.findById(id) ?: return@launch
+            sessionTrack = track
+            lastPlayedMap[id] = System.currentTimeMillis()
+            _currentTrack.value = track
+        }
+    }
+
+    private fun TrackEntity.localFile(): File? = localFilePath?.let { File(it) }?.takeIf { it.exists() }
+
     private fun TrackEntity.needsStreamResolve(): Boolean {
-        if (localFilePath != null) return false
+        if (localFile() != null) return false
         val s = streamUrl.orEmpty()
         val p = pageUrl.orEmpty()
-        return s.startsWith("yt:") || s.startsWith("sc:") ||
+        return s.startsWith("yt:") || s.startsWith("sc:") || s.startsWith("q:") ||
             p.contains("youtube.com", ignoreCase = true) ||
+            p.contains("youtu.be", ignoreCase = true) ||
             p.contains("soundcloud.com", ignoreCase = true)
     }
 
@@ -365,6 +391,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         val c = controller ?: return
         val count = c.mediaItemCount
         val currentIdx = c.currentMediaItemIndex
+        queueJob?.cancel()
         if (count <= currentIdx + 1) {
             _upcomingQueue.value = emptyList()
             return
@@ -372,23 +399,8 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         val ids = (currentIdx + 1 until minOf(count, currentIdx + 16)).mapNotNull { i ->
             c.getMediaItemAt(i).mediaId.toLongOrNull()
         }
-        viewModelScope.launch {
-            val upcoming = ids.mapNotNull { id -> dao.findById(id) }
-            _upcomingQueue.value = upcoming
-            prefetchNextTrack(upcoming.firstOrNull())
-        }
-    }
-
-    private fun prefetchNextTrack(next: TrackEntity?) {
-        prefetchJob?.cancel()
-        if (next == null || !next.needsStreamResolve() || !_isOnline.value) return
-        if (getCachedUrl(next.internalId) != null) return
-        prefetchJob = viewModelScope.launch(Dispatchers.IO) {
-            val fresh = searchRepo.resolveFreshStreamUrl(next.streamUrl, next.pageUrl)
-            if (!fresh.isNullOrBlank()) {
-                putCachedUrl(next.internalId, fresh)
-                dao.updateStreamUrl(next.internalId, fresh)
-            }
+        queueJob = viewModelScope.launch {
+            _upcomingQueue.value = ids.mapNotNull { id -> dao.findById(id) }
         }
     }
 
@@ -400,11 +412,13 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             listenedMs <= 60_000L -> 1
             else -> 2
         }
-        if (track.source != "LOCAL" && listenedMs < 15_000L) {
+        // "Без жанра" is every online track, so it must not be suppressed as a genre.
+        val hasGenre = track.source != "LOCAL" && track.genre != "Без жанра"
+        if (hasGenre && listenedMs < 15_000L) {
             val streak = (genreSkipStreaks[track.genre] ?: 0) + 1
             genreSkipStreaks[track.genre] = streak
             if (streak >= 5) suppressedGenres.add(track.genre)
-        } else if (track.source != "LOCAL") {
+        } else if (hasGenre) {
             genreSkipStreaks[track.genre] = 0
             suppressedGenres.remove(track.genre)
         }
@@ -458,41 +472,6 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private fun buildWaveQueries(
-        taste: TasteProfile,
-        selectedGenre: String?,
-        nightCalm: Boolean
-    ): List<String> {
-        val queries = mutableListOf<String>()
-        val artists = taste.topArtists.shuffled()
-
-        if (selectedGenre != null) {
-            artists.firstOrNull()?.let { queries.add("$it $selectedGenre") }
-            queries.add(selectedGenre)
-            return queries.distinct()
-        }
-
-        if (nightCalm) {
-            artists.firstOrNull()?.let { queries.add("$it chill") }
-            queries.add(listOf("ambient", "lofi chill", "night drive music").random())
-            return queries.distinct()
-        }
-
-        if (artists.isNotEmpty()) {
-            queries.add(artists[0])
-        }
-        if (artists.size >= 2) {
-            queries.add("${artists[1]} similar")
-        } else {
-            taste.recentLikedOrFinished.randomOrNull()?.let { track ->
-                queries.add("${track.artist} ${track.title} mix")
-            }
-        }
-
-        queries.add(listOf("hits", "rock", "electronic", "pop", "indie").random())
-        return queries.distinct().take(2)
-    }
-
     private fun diversifyByArtist(sorted: List<TrackEntity>): List<TrackEntity> {
         if (sorted.size <= 2) return sorted
         val pool = sorted.toMutableList()
@@ -516,139 +495,150 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     ): List<TrackEntity> {
         val topArtistSet = taste.topArtists.map { it.lowercase() }.toSet()
         val twoHoursMs = TimeUnit.HOURS.toMillis(2)
-        val ranked = pool.sortedByDescending { t: TrackEntity ->
+        // Score once per track: a random value inside a sort selector can crash the sort.
+        val ranked = pool.map { t: TrackEntity ->
             var s = t.score + (0..8).random()
             if (t.liked) s += 4
             if (t.artist.lowercase() in topArtistSet) s += 5
             if (t.source != "LOCAL" && t.genre in suppressedGenres) s -= 8
             val lastPlayed = lastPlayedMap[t.internalId] ?: t.lastPlayedMs
             if (lastPlayed > 0L && (now - lastPlayed) < twoHoursMs) s -= 12
-            s
-        }
+            t to s
+        }.sortedByDescending { it.second }.map { it.first }
         return diversifyByArtist(ranked)
     }
 
     fun startWave() {
         waveJob?.cancel()
+        playJob?.cancel()
+        waveActive = true
         waveJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
             val online = _isOnline.value
-            val nightCalm = isNightCalmWindow
             val active = dao.getAllActive(now)
             hydrateLastPlayed(active)
             val taste = buildTasteProfile(active)
-            val queries = buildWaveQueries(taste, _selectedGenre.value, nightCalm)
+            val genre = _selectedGenre.value ?: if (isNightCalmWindow) "Ночь" else null
 
             _waveReason.value = when {
                 !online -> "Офлайн · файлы и скачанное"
-                _selectedGenre.value != null && taste.topArtists.isNotEmpty() ->
-                    "Жанр: ${_selectedGenre.value} · по вкусу"
-                _selectedGenre.value != null -> "Жанр: ${_selectedGenre.value}"
-                nightCalm -> "Ночь · по твоим артистам"
-                taste.topArtists.isNotEmpty() ->
-                    "По вкусу · ${taste.topArtists.take(2).joinToString(", ")}"
-                else -> "Вразброс · YouTube + локалка"
+                genre != null -> "Популярное · $genre"
+                taste.recentLikedOrFinished.isNotEmpty() -> "По твоему вкусу и хиты"
+                else -> "Популярное сейчас"
             }
 
-            val localPool = if (online) {
-                active.distinctBy { it.uri }
-            } else {
-                active.filter { it.isDownloaded || it.source == "LOCAL" }
-            }
-
-            val immediateQueue = rankPool(localPool, taste, now)
-            if (immediateQueue.isNotEmpty()) {
-                playQueue(immediateQueue, 0)
-            } else if (!online) {
-                _playerNotice.value = "Нет локальных треков для офлайн-волны"
+            if (!online) {
+                val local = rankPool(active.filter { it.isDownloaded || it.source == "LOCAL" }, taste, now)
+                if (local.isEmpty()) _playerNotice.value = "Нет локальных треков для офлайн-волны"
+                else playQueue(local.take(100), 0)
                 return@launch
             }
 
-            if (!online) return@launch
+            // A favourite starts at once while recommendations load.
+            val opener = if (genre == null) taste.recentLikedOrFinished.shuffled().take(1) else emptyList()
+            if (opener.isNotEmpty()) playQueue(opener, 0)
 
-            val onlineSeed = withContext(Dispatchers.IO) {
-                val collected = mutableListOf<TrackEntity>()
-                var lastStatus = SourceStatusReport()
-                for (q in queries) {
-                    val batch = withTimeoutOrNull(16_000L) {
-                        searchRepo.searchAllWithStatus(
-                            query = q,
-                            localTracks = emptyList(),
-                            skipUnder60 = prefs.skipUnder60Sec,
-                            customFeedUrl = prefs.customFeedUrl,
-                            soundcloudEnabled = _soundcloudEnabled.value
-                        )
-                    } ?: continue
-                    lastStatus = batch.status
-                    collected += batch.tracks.take(8).mapNotNull { candidateToEntity(it) }
-                }
-                _sourceStatus.value = lastStatus
-                collected.distinctBy { it.uri }
+            var tracks = recommended(taste, genre, opener)
+            if (tracks.isEmpty()) tracks = rankPool(active, taste, now).take(50)
+            when {
+                tracks.isEmpty() -> _playerNotice.value = "Волна не нашла треки"
+                opener.isEmpty() -> playQueue(tracks, 0)
+                else -> appendToQueue(tracks)
             }
+        }
+    }
 
-            if (onlineSeed.isEmpty()) {
-                if (immediateQueue.isEmpty()) {
-                    _playerNotice.value = _sourceStatus.value.lastError.ifBlank { "Волна не нашла треки" }
-                }
-                return@launch
-            }
+    private suspend fun recommended(
+        taste: TasteProfile,
+        genre: String?,
+        exclude: List<TrackEntity>
+    ): List<TrackEntity> {
+        val found = withTimeoutOrNull(20_000L) {
+            recommender.recommend(taste.recentLikedOrFinished, taste.topArtists, genre)
+        }.orEmpty()
+        val now = System.currentTimeMillis()
+        val recent = now - TimeUnit.HOURS.toMillis(2)
+        val skip = exclude.map { it.internalId }.toSet()
+        return toEntities(found.take(25)).distinctBy { it.internalId }.filter {
+            !it.bannedForever && it.hiddenUntilMs <= now && it.internalId !in skip &&
+                (lastPlayedMap[it.internalId] ?: it.lastPlayedMs) < recent
+        }
+    }
 
-            val merged = rankPool((localPool + onlineSeed).distinctBy { it.uri }, taste, now)
-            val current = _currentTrack.value
-            if (current == null) {
-                playQueue(merged, 0)
-            } else {
-                val existingIds = buildSet {
-                    add(current.internalId)
-                    _upcomingQueue.value.forEach { add(it.internalId) }
-                }
-                val additions = merged.filter { it.internalId !in existingIds }.take(12)
-                if (additions.isNotEmpty()) {
-                    runWithController { c ->
-                        val insertAt = (c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount)
-                        additions.forEachIndexed { offset, entity ->
-                            c.addMediaItem(insertAt + offset, entity.toMediaItem())
-                        }
-                        syncUpcomingQueue()
-                    }
-                }
-            }
+    private fun appendToQueue(tracks: List<TrackEntity>) {
+        runWithController { c ->
+            val queued = (0 until c.mediaItemCount).map { c.getMediaItemAt(it).mediaId }.toSet()
+            c.addMediaItems(
+                c.mediaItemCount,
+                tracks.filter { it.internalId.toString() !in queued }.map { it.toMediaItem() }
+            )
+        }
+    }
+
+    /** Keeps the wave endless: adds more when three or fewer tracks remain. */
+    private fun extendWave() {
+        val c = controller ?: return
+        if (!waveActive || !_isOnline.value || waveJob?.isActive == true) return
+        if (c.mediaItemCount - c.currentMediaItemIndex > 3) return
+        waveJob = viewModelScope.launch {
+            val taste = buildTasteProfile(dao.getAllActive(System.currentTimeMillis()))
+            appendToQueue(recommended(taste, _selectedGenre.value, emptyList()))
         }
     }
 
     fun searchQuery(query: String) {
         searchJob?.cancel()
+        val generation = ++searchGeneration
+        val q = query.trim()
+        // Earlier results that still match stay on screen while the new search runs.
+        val carry = if (q.isEmpty()) emptyList() else _searchResults.value.filter {
+            it.title.contains(q, true) || it.artist.contains(q, true)
+        }
         searchJob = viewModelScope.launch {
             _isSearching.value = true
             try {
-                delay(350)
                 val local = dao.getAllActive(System.currentTimeMillis())
-                if (_isOnline.value) {
-                    val batch = withTimeoutOrNull(22_000L) {
-                        searchRepo.searchAllWithStatus(
-                            query = query,
-                            localTracks = local,
-                            skipUnder60 = prefs.skipUnder60Sec,
-                            customFeedUrl = prefs.customFeedUrl,
-                            soundcloudEnabled = _soundcloudEnabled.value
-                        )
-                    }
-                    if (batch != null) {
-                        _searchResults.value = batch.tracks
-                        _sourceStatus.value = batch.status
-                    } else {
-                        _sourceStatus.value = SourceStatusReport(
-                            activeSources = listOf("OFFLINE"),
-                            lastError = "Таймаут поиска, показаны локальные треки"
-                        )
-                        _searchResults.value = localOfflineCandidates(local, query)
-                    }
+                val localNow = localOfflineCandidates(local, q)
+                _searchResults.value = searchRepo.deduplicateBest(localNow + carry)
+
+                if (q.isEmpty() || !_isOnline.value) {
+                    _sourceStatus.value = SourceStatusReport(
+                        activeSources = if (_isOnline.value) emptyList() else listOf("OFFLINE")
+                    )
+                    return@launch
+                }
+                _sourceStatus.value = SourceStatusReport()
+                delay(200)
+
+                val batch = withTimeoutOrNull(22_000L) {
+                    searchRepo.searchAllWithStatus(
+                        query = q,
+                        localTracks = local,
+                        skipUnder60 = prefs.skipUnder60Sec,
+                        customFeedUrl = prefs.customFeedUrl,
+                        soundcloudEnabled = _soundcloudEnabled.value,
+                        onPartial = { partial ->
+                            if (generation == searchGeneration) {
+                                val hasOnline = partial.status.activeSources.any { it != "LOCAL" }
+                                _searchResults.value = if (hasOnline) {
+                                    partial.tracks
+                                } else {
+                                    searchRepo.deduplicateBest(partial.tracks + carry)
+                                }
+                                _sourceStatus.value = partial.status
+                            }
+                        }
+                    )
+                }
+                if (batch != null) {
+                    _searchResults.value = batch.tracks
+                    _sourceStatus.value = batch.status
                 } else {
-                    _searchResults.value = localOfflineCandidates(local, query)
-                    _sourceStatus.value = SourceStatusReport(activeSources = listOf("OFFLINE"))
+                    _sourceStatus.value = _sourceStatus.value.copy(lastError = "Таймаут поиска, показано найденное")
                 }
             } finally {
-                _isSearching.value = false
+                // A cancelled search must not hide the progress bar of the newer one.
+                if (generation == searchGeneration) _isSearching.value = false
             }
         }
     }
@@ -677,15 +667,17 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playSearchCandidate(candidate: SearchTrackCandidate, allCandidates: List<SearchTrackCandidate> = emptyList()) {
         if (!candidate.isFullStream) return
-        viewModelScope.launch {
-            val entities = withContext(Dispatchers.IO) {
-                val list = if (allCandidates.isNotEmpty()) allCandidates else listOf(candidate)
-                list.mapNotNull { candidateToEntity(it) }
+        waveActive = false
+        waveJob?.cancel()
+        playJob?.cancel()
+        playJob = viewModelScope.launch {
+            val list = allCandidates.ifEmpty { listOf(candidate) }
+            val pairs = withContext(Dispatchers.IO) {
+                list.mapNotNull { item -> candidateToEntity(item)?.let { item to it } }
             }
-            if (entities.isEmpty()) return@launch
-            val targetUri = candidate.localUri ?: candidate.pageUrl ?: candidate.streamUrl
-            val idx = entities.indexOfFirst { it.uri == targetUri }.coerceAtLeast(0)
-            playQueue(entities, idx)
+            if (pairs.isEmpty()) return@launch
+            val idx = pairs.indexOfFirst { it.first == candidate }.coerceAtLeast(0)
+            playQueue(pairs.map { it.second }, idx)
         }
     }
 
@@ -693,31 +685,37 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         if (!candidate.isFullStream) return
         viewModelScope.launch {
             val entity = withContext(Dispatchers.IO) { candidateToEntity(candidate) } ?: return@launch
-            val c = controller
-            if (c == null || c.mediaItemCount == 0) {
-                playQueue(listOf(entity), 0)
-                return@launch
+            runWithController { c ->
+                if (c.mediaItemCount == 0) {
+                    playQueue(listOf(entity), 0)
+                } else {
+                    val insertIdx = (c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount)
+                    c.addMediaItem(insertIdx, entity.toMediaItem())
+                    _playerNotice.value = "Добавлено в очередь: ${entity.title}"
+                }
             }
-            val insertIdx = (c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount)
-            c.addMediaItem(insertIdx, entity.toMediaItem())
-            syncUpcomingQueue()
-            _playerNotice.value = "Добавлено в очередь: ${entity.title}"
         }
     }
 
     fun jumpToQueueIndex(queueIndex: Int) {
         val c = controller ?: return
-        val target = (c.currentMediaItemIndex + 1 + queueIndex).coerceAtMost(c.mediaItemCount - 1)
-        if (target >= 0) {
-            c.seekToDefaultPosition(target)
-            c.play()
-        }
+        val id = _upcomingQueue.value.getOrNull(queueIndex)?.internalId?.toString() ?: return
+        val target = (c.currentMediaItemIndex + 1 until c.mediaItemCount)
+            .firstOrNull { c.getMediaItemAt(it).mediaId == id } ?: return
+        c.seekToDefaultPosition(target)
+        if (c.playbackState == Player.STATE_IDLE) c.prepare()
+        c.play()
     }
+
+    private suspend fun toEntities(candidates: List<SearchTrackCandidate>): List<TrackEntity> =
+        withContext(Dispatchers.IO) { candidates.mapNotNull { candidateToEntity(it) } }
 
     private suspend fun candidateToEntity(candidate: SearchTrackCandidate): TrackEntity? {
         val stableUri = candidate.localUri ?: candidate.pageUrl ?: candidate.streamUrl ?: return null
-        val existing = dao.findByUri(stableUri)
-        if (existing != null) return existing
+        // A library track may be stored under its page URL rather than its file path.
+        for (uri in listOfNotNull(candidate.localUri, candidate.pageUrl, candidate.streamUrl)) {
+            dao.findByUri(uri)?.let { return it }
+        }
         val id = dao.insert(
             TrackEntity(
                 uri = stableUri,
@@ -733,7 +731,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                 bitrateKbps = candidate.bitrateKbps
             )
         )
-        return dao.findById(id)
+        return dao.findById(id) ?: dao.findByUri(stableUri)
     }
 
     fun downloadCandidate(candidate: SearchTrackCandidate) {
@@ -745,46 +743,82 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadTrack(track: TrackEntity) {
+        if (track.localFile() != null || track.source == "LOCAL") {
+            _playerNotice.value = "Уже на устройстве"
+            return
+        }
+        if (!downloading.add(track.internalId)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val url = getCachedUrl(track.internalId)
-                ?: if (!track.needsStreamResolve() && track.streamUrl?.startsWith("http") == true) {
-                    track.streamUrl
-                } else {
-                    searchRepo.resolveFreshStreamUrl(track.streamUrl, track.pageUrl)
-                } ?: return@launch
-
             val dir = File(app.filesDir, "downloads").apply { mkdirs() }
             val tempFile = File(dir, "track_${track.internalId}.part")
-            val outFile = File(dir, "track_${track.internalId}.m4a")
-            val ok = runCatching {
-                val req = Request.Builder().url(url).build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    if (contentType.contains("text/html") || contentType.contains("application/json")) {
-                        return@use false
-                    }
-                    resp.body?.byteStream()?.use { input ->
-                        tempFile.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    true
+            try {
+                val url = if (track.needsStreamResolve()) {
+                    searchRepo.resolveFreshStreamUrl(track.streamUrl, track.pageUrl, allowHls = false)
+                } else {
+                    track.streamUrl?.takeIf { it.startsWith("http") }
                 }
-            }.getOrDefault(false)
-
-            if (ok && tempFile.exists() && tempFile.length() > 4_096L && !looksLikeHtml(tempFile)) {
-                if (outFile.exists()) outFile.delete()
-                val renamed = tempFile.renameTo(outFile)
-                if (renamed && outFile.exists() && outFile.length() > 4_096L) {
-                    dao.markDownloaded(track.internalId, true, outFile.absolutePath, outFile.length())
-                    if (_currentTrack.value?.internalId == track.internalId) {
-                        _currentTrack.value = dao.findById(track.internalId)
-                    }
-                    _playerNotice.value = "Скачано: ${track.title}"
+                if (url == null || url.substringBefore('?').contains(".m3u8", ignoreCase = true)) {
+                    _playerNotice.value = "Для этого трека нет файла для скачивания"
                     return@launch
                 }
+
+                var extension = "m4a"
+                val request = Request.Builder().url(url).build()
+                val complete = httpClient.newCall(request).execute().use { resp ->
+                    val type = resp.header("Content-Type").orEmpty().lowercase()
+                    val body = resp.body
+                    if (!resp.isSuccessful || body == null || type.contains("text/html") ||
+                        type.contains("application/json") || type.contains("mpegurl")
+                    ) {
+                        return@use false
+                    }
+                    if (type.contains("webm")) extension = "webm"
+                    if (type.contains("mpeg")) extension = "mp3"
+                    val expected = body.contentLength()
+                    body.byteStream().use { input ->
+                        tempFile.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                    expected <= 0L || tempFile.length() == expected
+                }
+
+                val outFile = File(dir, "track_${track.internalId}.$extension")
+                if (complete && tempFile.length() > 4_096L && !looksLikeHtml(tempFile)) {
+                    if (outFile.exists()) outFile.delete()
+                    if (tempFile.renameTo(outFile)) {
+                        dao.markDownloaded(track.internalId, true, outFile.absolutePath, outFile.length())
+                        refreshCurrent(track.internalId)
+                        _playerNotice.value = "Скачано: ${track.title}"
+                        return@launch
+                    }
+                }
+                _playerNotice.value = "Не удалось скачать трек"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _playerNotice.value = "Не удалось скачать трек"
+            } finally {
+                tempFile.delete()
+                downloading.remove(track.internalId)
             }
-            if (tempFile.exists()) tempFile.delete()
-            _playerNotice.value = "Не удалось скачать трек"
+        }
+    }
+
+    private suspend fun refreshCurrent(id: Long) {
+        val updated = dao.findById(id) ?: return
+        withContext(Dispatchers.Main.immediate) {
+            // The user may have switched tracks while the database was busy.
+            if (_currentTrack.value?.internalId == id) {
+                _currentTrack.value = updated
+                sessionTrack = updated
+            }
         }
     }
 
@@ -794,20 +828,30 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val read = input.read(buf)
             if (read <= 0) return true
             val head = String(buf, 0, read, Charsets.UTF_8).trimStart().lowercase()
-            head.startsWith("<!doctype") || head.startsWith("<html")
+            head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("#extm3u")
         }
     }.getOrDefault(false)
 
     fun playOfflineTrack(track: TrackEntity, list: List<TrackEntity>) {
+        waveActive = false
+        waveJob?.cancel()
+        playJob?.cancel()
         val idx = list.indexOfFirst { it.internalId == track.internalId }.coerceAtLeast(0)
         playQueue(list, idx)
     }
 
     private fun TrackEntity.toMediaItem(): MediaItem {
-        val playUri = localFilePath?.let { "file://$it" } ?: streamUrl ?: uri
+        val file = localFile()
+        val playUri = when {
+            file != null -> Uri.fromFile(file)
+            needsStreamResolve() -> StreamUri.build(internalId, streamUrl, pageUrl)
+            else -> Uri.parse(streamUrl ?: uri)
+        }
         return MediaItem.Builder()
             .setMediaId(internalId.toString())
             .setUri(playUri)
+            // Kept so the service can resolve again even after swapping the URI.
+            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(playUri).build())
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(title)
@@ -817,58 +861,54 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             .build()
     }
 
+    /** Starts at once: the link of each online track is resolved inside the player. */
     private fun playQueue(list: List<TrackEntity>, startIndex: Int) {
-        viewModelScope.launch {
-            val refreshed = withContext(Dispatchers.IO) {
-                list.mapIndexed { idx, t ->
-                    val isStart = idx == startIndex
-                    if (isStart && t.needsStreamResolve() && t.streamUrl?.startsWith("http") != true) {
-                        val fresh = getCachedUrl(t.internalId)
-                            ?: searchRepo.resolveFreshStreamUrl(t.streamUrl, t.pageUrl)
-                        if (!fresh.isNullOrBlank()) {
-                            putCachedUrl(t.internalId, fresh)
-                            dao.updateStreamUrl(t.internalId, fresh)
-                            t.copy(streamUrl = fresh)
-                        } else t
-                    } else t
-                }
-            }
-            val startTrack = refreshed[startIndex]
-            if (startTrack.needsStreamResolve() && startTrack.streamUrl?.startsWith("http") != true) {
-                _playerNotice.value = "Не удалось получить аудиопоток"
-                return@launch
-            }
-            val items = refreshed.map { it.toMediaItem() }
-            retryCountForCurrent = 0
-            ignorePositionUntilMs = 0L
-            _positionMs.value = 0L
-            sessionStartMs = System.currentTimeMillis()
-            lastPlayedMap[startTrack.internalId] = sessionStartMs
-            _currentTrack.value = startTrack
-            runWithController { c ->
-                c.setMediaItems(items, startIndex, 0L)
-                c.prepare()
-                c.play()
-                syncUpcomingQueue()
-            }
+        if (list.isEmpty()) return
+        val index = startIndex.coerceIn(0, list.lastIndex)
+        val from = (index - 50).coerceAtLeast(0)
+        val window = list.subList(from, minOf(list.size, index + 100))
+        switchTo(window[index - from])
+        runWithController { c ->
+            c.setMediaItems(window.map { it.toMediaItem() }, index - from, 0L)
+            c.prepare()
+            c.play()
         }
     }
 
     fun togglePlayPause() {
-        runWithController { if (it.isPlaying) it.pause() else it.play() }
+        runWithController { c ->
+            when {
+                c.playbackState == Player.STATE_ENDED -> {
+                    c.seekToDefaultPosition()
+                    c.play()
+                }
+                c.playbackState == Player.STATE_IDLE -> {
+                    c.prepare()
+                    c.play()
+                }
+                c.playWhenReady -> c.pause()
+                else -> c.play()
+            }
+        }
     }
 
     fun nextTrack() {
         val c = controller
         if (c != null && c.hasNextMediaItem()) {
             c.seekToNextMediaItem()
+            if (c.playbackState == Player.STATE_IDLE) c.prepare()
         } else {
             startWave()
         }
     }
 
     fun prevTrack() {
-        controller?.let { if (it.hasPreviousMediaItem()) it.seekToPreviousMediaItem() }
+        controller?.let {
+            if (it.hasPreviousMediaItem()) {
+                it.seekToPreviousMediaItem()
+                if (it.playbackState == Player.STATE_IDLE) it.prepare()
+            }
+        }
     }
 
     fun seekTo(ms: Long) {
@@ -884,7 +924,7 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             val next = !t.liked
             val delta = if (next && !t.likeBonusGiven) 3 else 0
             dao.updateLike(t.internalId, next, delta, next || t.likeBonusGiven)
-            _currentTrack.value = dao.findById(t.internalId)
+            refreshCurrent(t.internalId)
         }
     }
 
@@ -892,7 +932,13 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
         val t = _currentTrack.value ?: return
         viewModelScope.launch {
             dao.banForever(t.internalId)
-            nextTrack()
+            val c = controller ?: return@launch
+            val id = t.internalId.toString()
+            val wasLast = !c.hasNextMediaItem()
+            for (i in c.mediaItemCount - 1 downTo 0) {
+                if (c.getMediaItemAt(i).mediaId == id) c.removeMediaItem(i)
+            }
+            if (wasLast) startWave()
         }
     }
 
@@ -936,15 +982,16 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
                     )
             }.forEach { file ->
                 val uriStr = file.uri.toString()
-                val durationMs = runCatching {
-                    retriever.setDataSource(app, file.uri)
+                // After a failed setDataSource the retriever still holds the previous file.
+                val readable = runCatching { retriever.setDataSource(app, file.uri) }.isSuccess
+                val durationMs = if (!readable) 0L else runCatching {
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 }.getOrDefault(0L)
                 if (prefs.skipUnder60Sec && durationMs in 1..59_999L) return@forEach
-                val title = runCatching {
+                val title = if (!readable) (file.name ?: "Без названия").substringBeforeLast('.') else runCatching {
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: (file.name ?: "Без названия").substringBeforeLast('.')
-                val artist = runCatching {
+                val artist = if (!readable) "Неизвестный автор" else runCatching {
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Неизвестный автор"
                 if (dao.findByUri(uriStr) == null) {
@@ -963,6 +1010,14 @@ class KluchViewModel(application: Application) : AndroidViewModel(application) {
             }
             runCatching { retriever.release() }
         }
+    }
+
+    override fun onCleared() {
+        controller?.removeListener(playerListener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        controller = null
+        super.onCleared()
     }
 
     private fun checkOnline(): Boolean {
