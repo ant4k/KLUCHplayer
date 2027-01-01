@@ -74,9 +74,8 @@ interface TrackDao {
     @Query("UPDATE tracks SET bannedForever = 1, score = score - 1 WHERE internalId = :id")
     suspend fun banForever(id: Long)
 
-        @Query("UPDATE tracks SET hiddenUntilMs = 0, bannedForever = 0")
+    @Query("UPDATE tracks SET hiddenUntilMs = 0, bannedForever = 0")
     suspend fun restoreAllHidden()
-
 }
 
 @Database(entities = [TrackEntity::class], version = 3, exportSchema = false)
@@ -85,7 +84,7 @@ abstract class KluchDatabase : RoomDatabase() {
 
     companion object {
         fun build(context: Context): KluchDatabase =
-            Room.databaseBuilder(context, KluchDatabase::class.java, "kluch_db.sqlite")
+            Room.databaseBuilder(context, KluchDatabase::class.java, "kluch.db")
                 .fallbackToDestructiveMigration()
                 .build()
     }
