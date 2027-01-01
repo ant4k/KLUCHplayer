@@ -23,6 +23,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +36,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 enum class KluchRoute {
     Home,
@@ -61,6 +65,12 @@ class KluchNavController(initial: KluchRoute = KluchRoute.Home) {
         }
     }
 
+    fun closePlayer() {
+        showQueueSheet = false
+        showSleepSheet = false
+        showFullPlayer = false
+    }
+
     fun handleBack(): Boolean = when {
         showQueueSheet -> {
             showQueueSheet = false
@@ -80,10 +90,25 @@ class KluchNavController(initial: KluchRoute = KluchRoute.Home) {
         }
         else -> false
     }
+
+    companion object {
+        /** Keeps the open screen across rotation and process restarts. */
+        val Saver = listSaver<KluchNavController, String>(
+            save = { nav -> listOf(nav.showFullPlayer.toString()) + nav.backStack.map { it.name } },
+            restore = { saved ->
+                KluchNavController().apply {
+                    showFullPlayer = saved.first().toBoolean()
+                    backStack.clear()
+                    backStack.addAll(saved.drop(1).map { KluchRoute.valueOf(it) })
+                }
+            }
+        )
+    }
 }
 
 @Composable
-fun rememberKluchNavController(): KluchNavController = remember { KluchNavController() }
+fun rememberKluchNavController(): KluchNavController =
+    rememberSaveable(saver = KluchNavController.Saver) { KluchNavController() }
 
 @Composable
 fun KluchBackHandler(nav: KluchNavController) {
@@ -104,6 +129,18 @@ fun KluchTrackSlider(
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(0f) }
     var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
+    // The gesture blocks live long, so they read the latest values through these.
+    val latestDuration by rememberUpdatedState(durationMs)
+    val latestSeek by rememberUpdatedState(onSeekTo)
+
+    // Never let an unconfirmed seek freeze the slider (new track, failed seek).
+    LaunchedEffect(durationMs) { pendingSeekMs = null }
+    LaunchedEffect(pendingSeekMs) {
+        if (pendingSeekMs != null) {
+            delay(2_000L)
+            pendingSeekMs = null
+        }
+    }
 
     LaunchedEffect(positionMs) {
         val pending = pendingSeekMs
@@ -140,25 +177,28 @@ fun KluchTrackSlider(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(34.dp)
-                .pointerInput(safeDuration) {
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
+                        if (latestDuration <= 0L) return@detectTapGestures
                         val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        val targetMs = (f * safeDuration).toLong()
+                        val targetMs = (f * latestDuration).toLong()
                         dragFraction = f
                         pendingSeekMs = targetMs
-                        onSeekTo(targetMs)
+                        latestSeek(targetMs)
                     }
                 }
-                .pointerInput(safeDuration) {
+                .pointerInput(Unit) {
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
                             isDragging = true
                             dragFraction = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         },
                         onDragEnd = {
-                            val targetMs = (dragFraction * safeDuration).toLong()
-                            pendingSeekMs = targetMs
-                            onSeekTo(targetMs)
+                            if (latestDuration > 0L) {
+                                val targetMs = (dragFraction * latestDuration).toLong()
+                                pendingSeekMs = targetMs
+                                latestSeek(targetMs)
+                            }
                             isDragging = false
                         },
                         onDragCancel = { isDragging = false },
