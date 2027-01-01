@@ -130,6 +130,8 @@ fun KluchBackdrop(
     }
 
     LaunchedEffect(snowEnabled, driftIntensity) {
+        // Without falling snow nothing moves: do not request frames.
+        if (!snowEnabled) return@LaunchedEffect
         val clampedIntensity = driftIntensity.coerceIn(0f, 1f)
         var lastNanos = 0L
         while (true) {
@@ -185,7 +187,7 @@ fun KluchBackdrop(
             )
         }
 
-        if (snowEnabled || driftIntensity > 0.001f) {
+        if (snowEnabled) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
